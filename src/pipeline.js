@@ -26,6 +26,7 @@ import {
   processAwaitingInfoItems,
   isAwaitingInfoVerdict,
   qualifyingReplyFrom,
+  consumedCommentMarker,
   foldCommentsIntoEvent,
 } from './awaiting_info.js';
 
@@ -470,7 +471,13 @@ export async function processEvent(config, event, adapter, { comments = null, re
       }
 
       try {
-        await enqueue(config, { event: enrichedEvent, assessment, queue_reason, reassessed_from: reassessedFrom });
+        await enqueue(config, {
+          event: enrichedEvent,
+          assessment,
+          queue_reason,
+          reassessed_from: reassessedFrom,
+          consumed_comment: consumedCommentMarker(thread),
+        });
       } catch (queueErr) {
         // Queue write failure is non-fatal; log and continue so the event is
         // still reflected in the returned result.
@@ -519,6 +526,7 @@ export async function processEvent(config, event, adapter, { comments = null, re
           queue_reason: deferredQueueReason,
           dispatch_results,
           reassessed_from: reassessedFrom,
+          consumed_comment: consumedCommentMarker(thread),
         });
       } catch (queueErr) {
         console.warn(`[pipeline] enqueue failed for event ${eventId}: ${queueErr.message}`);
@@ -716,7 +724,7 @@ export async function runPipeline(config, events, adapter) {
       }
       try {
         const comments = await adapter.list_comments(config, event);
-        if (qualifyingReplyFrom(comments) === null) {
+        if (qualifyingReplyFrom(comments, latest) === null) {
           continue;
         }
         record(await processEvent(config, event, adapter, { comments, reassessedFrom: latest.id }));

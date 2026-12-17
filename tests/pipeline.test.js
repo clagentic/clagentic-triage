@@ -1027,7 +1027,7 @@ describe('runPipeline — awaiting_info reply detection (lr-910ca2)', () => {
 import { resolveItem as _resolveItem } from '../src/queue.js';
 import { startLlmStub, NEEDS_INFO_VERDICT } from './fixtures/llm-stub.js';
 
-const REPORTER = { user: { login: 'reporter', type: 'User' }, body: 'running console v2.3.4' };
+const REPORTER = { id: 101, user: { login: 'reporter', type: 'User' }, body: 'running console v2.3.4', created_at: '2026-12-01T00:00:00Z' };
 const BOT = { user: { login: 'clagentic-triage[bot]', type: 'Bot' }, body: 'Which version?' };
 const LONG_AGO = '2000-01-01T00:00:00Z';
 const FAR_FUTURE = '2099-01-01T00:00:00Z';
@@ -1057,6 +1057,16 @@ const THREAD_ROWS = [
     name: 'overridden needs_changes item is reply-checked the same way (AC4)',
     seed: { status: 'overridden' }, event: { comment_count: 1, metadata: { updated_at: FAR_FUTURE } }, comments: [REPORTER],
     listCalls: 1, prompt: [/v2\.3\.4/], fresh: 'awaiting_info', old: 'overridden', linked: true,
+  },
+  {
+    name: 'two polls over the same thread produce exactly one reassessment (consumed-comment marker)',
+    seed: { status: 'pending' }, poll: false, polls: 2, comments: [REPORTER],
+    listCalls: 2, assessCalls: 1, prompt: [/v2\.3\.4/], fresh: 'awaiting_info', old: 'superseded',
+  },
+  {
+    name: 'two polls over a resolved item thread produce exactly one reassessment (consumed-comment marker)',
+    seed: { status: 'approved' }, event: { comment_count: 1, metadata: { updated_at: FAR_FUTURE } },
+    polls: 2, comments: [REPORTER], listCalls: 2, assessCalls: 1, prompt: [/v2\.3\.4/], fresh: 'awaiting_info', old: 'approved',
   },
   {
     name: 'terminal item whose last comment is the bot enqueues nothing (AC5)',
@@ -1114,10 +1124,14 @@ describe('runPipeline — comment folding and terminal reply-check', () => {
           ? []
           : [makeEvent({ id: 'owner/repo#328', number: 328, body: 'It does not work.', ...row.event })];
 
-        const { errors } = await runPipeline(config, polled, adapter);
+        let errors = [];
+        for (let poll = 0; poll < (row.polls ?? 1); poll += 1) {
+          ({ errors } = await runPipeline(config, polled, adapter));
+          assert.equal(errors.length, 0);
+        }
 
-        assert.equal(errors.length, 0);
         assert.equal(listCalls, row.listCalls);
+        if (row.assessCalls !== undefined) assert.equal(stub.prompts.length, row.assessCalls);
         for (const re of row.prompt) assert.match(stub.prompts.join('\n'), re);
         for (const re of row.notPrompt ?? []) assert.doesNotMatch(stub.prompts.join('\n'), re);
 

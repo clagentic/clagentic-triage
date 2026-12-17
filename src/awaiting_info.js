@@ -189,23 +189,58 @@ function _lastComment(comments) {
  */
 export async function findQualifyingReply(config, adapter, item) {
   const comments = await adapter.list_comments(config, item.event);
-  return qualifyingReplyFrom(comments);
+  return qualifyingReplyFrom(comments, item);
+}
+
+/**
+ * The marker an enqueued item records for the last comment its assessment
+ * consumed, so the same comment never qualifies as a reply again.
+ *
+ * @param {object[]} comments - the thread the assessment saw, oldest first
+ * @returns {{ id: number|null, created_at: string|null }|null}
+ */
+export function consumedCommentMarker(comments) {
+  const last = _lastComment(comments ?? []);
+  return last === null ? null : { id: last.id ?? null, created_at: last.created_at ?? null };
+}
+
+/**
+ * True when `comment` is newer than the item's consumed-comment marker. An
+ * item with no marker (queued before markers existed), or a comment/marker pair
+ * with neither comparable ids nor timestamps, is treated as newer: today's
+ * behaviour is kept rather than guessing.
+ */
+function _isNewerThanMarker(comment, marker) {
+  if (!marker) {
+    return true;
+  }
+  if (typeof comment.id === 'number' && typeof marker.id === 'number') {
+    return comment.id > marker.id;
+  }
+  const commentAt = Date.parse(comment.created_at ?? '');
+  const markerAt = Date.parse(marker.created_at ?? '');
+  if (Number.isFinite(commentAt) && Number.isFinite(markerAt)) {
+    return commentAt > markerAt;
+  }
+  return true;
 }
 
 /**
  * The qualifying reply in an already-fetched comment list: the last comment
- * when it is not the bot's own, else null. Shared by the pending awaiting_info
- * scan and the terminal-item reply-check so both apply one signal.
+ * when it is not the bot's own and, when `item` records a consumed comment,
+ * newer than it; else null. Shared by the pending awaiting_info scan and the
+ * terminal-item reply-check so both apply one signal.
  *
  * @param {object[]} comments - list_comments() result, oldest first
+ * @param {object|null} [item] - queue item whose `consumed_comment` marker bounds the reply
  * @returns {object|null}
  */
-export function qualifyingReplyFrom(comments) {
+export function qualifyingReplyFrom(comments, item = null) {
   const last = _lastComment(comments);
   if (last === null || !_isNonBotComment(last)) {
     return null;
   }
-  return last;
+  return _isNewerThanMarker(last, item?.consumed_comment) ? last : null;
 }
 
 /**
@@ -283,6 +318,7 @@ export async function reassessAwaitingInfoItem(config, adapter, item, reply, { e
       event: { ...enrichedEvent, body: item.event.body },
       assessment: freshAssessment,
       queue_reason: queueReason,
+      consumed_comment: consumedCommentMarker([reply]),
     });
   }
 
