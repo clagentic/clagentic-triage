@@ -175,6 +175,19 @@ describe('list_events', () => {
     assert.equal(pr.metadata.base_ref, 'main');
   });
 
+  for (const row of [
+    { name: 'keeps the raw comments count as comment_count', raw: { comments: 3 }, expect: 3 },
+    { name: 'keeps a zero comments count as 0, not absent', raw: { comments: 0 }, expect: 0 },
+    { name: 'leaves comment_count absent when the payload has no comments field', raw: {}, expect: undefined },
+  ]) {
+    it(`list_events ${row.name}`, async () => {
+      globalThis.fetch = async () => mockResponse(200, [makeRawIssue(row.raw)]);
+      const [event] = await list_events(makeConfig(), '2024-01-01T00:00:00Z');
+      assert.equal(event.comment_count, row.expect);
+      assert.equal('comment_count' in event, row.expect !== undefined);
+    });
+  }
+
   // -------------------------------------------------------------------------
   // Test 2: bot events are filtered out
   // -------------------------------------------------------------------------

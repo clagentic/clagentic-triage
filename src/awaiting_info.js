@@ -189,12 +189,43 @@ function _lastComment(comments) {
  */
 export async function findQualifyingReply(config, adapter, item) {
   const comments = await adapter.list_comments(config, item.event);
-  const last = _lastComment(comments);
+  return qualifyingReplyFrom(comments);
+}
 
+/**
+ * The qualifying reply in an already-fetched comment list: the last comment
+ * when it is not the bot's own, else null. Shared by the pending awaiting_info
+ * scan and the terminal-item reply-check so both apply one signal.
+ *
+ * @param {object[]} comments - list_comments() result, oldest first
+ * @returns {object|null}
+ */
+export function qualifyingReplyFrom(comments) {
+  const last = _lastComment(comments);
   if (last === null || !_isNonBotComment(last)) {
     return null;
   }
   return last;
+}
+
+/**
+ * Fold comments into an event's body, oldest first, each attributed to its
+ * author. This is the one construction every assessment of an issue with an
+ * existing thread goes through (first-time poll, awaiting_info reply,
+ * terminal reply-check, retriage): enrich()/assess() have no separate
+ * conversation input, so the thread rides in the body.
+ *
+ * @param {object} event
+ * @param {object[]} comments - list_comments() result, oldest first
+ * @returns {object} a new event; the input is not mutated
+ */
+export function foldCommentsIntoEvent(event, comments) {
+  let body = event.body ?? '';
+  for (const comment of comments) {
+    const author = comment.user?.login ?? 'someone';
+    body += `\n\n---\nReply from @${author}:\n${comment.body ?? ''}`;
+  }
+  return { ...event, body };
 }
 
 /**
@@ -219,12 +250,7 @@ export async function findQualifyingReply(config, adapter, item) {
  * @returns {Promise<{ resolved_id: string, new_item: object|null, should_dispatch: boolean }>}
  */
 export async function reassessAwaitingInfoItem(config, adapter, item, reply, { enrich, assess }) {
-  const replyAuthor = reply.user?.login ?? 'someone';
-  const replyBody = reply.body ?? '';
-  const eventWithReply = {
-    ...item.event,
-    body: `${item.event.body ?? ''}\n\n---\nReply from @${replyAuthor}:\n${replyBody}`,
-  };
+  const eventWithReply = foldCommentsIntoEvent(item.event, [reply]);
 
   const enrichedEvent = await enrich(config, eventWithReply, adapter);
   const freshAssessment = await assess(config, enrichedEvent);
@@ -251,7 +277,13 @@ export async function reassessAwaitingInfoItem(config, adapter, item, reply, { e
 
   let newItem = null;
   if (!should_dispatch) {
-    newItem = await enqueue(config, { event: enrichedEvent, assessment: freshAssessment, queue_reason: queueReason });
+    // The queued record keeps the unfolded body so a later re-assessment folds
+    // the live thread once, not on top of an earlier fold.
+    newItem = await enqueue(config, {
+      event: { ...enrichedEvent, body: item.event.body },
+      assessment: freshAssessment,
+      queue_reason: queueReason,
+    });
   }
 
   return { resolved_id: item.id, new_item: newItem, should_dispatch };

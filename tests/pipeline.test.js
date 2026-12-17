@@ -1014,3 +1014,129 @@ describe('runPipeline — awaiting_info reply detection (lr-910ca2)', () => {
     assert.equal(all.length, 1, 'no duplicate entry should have been created');
   });
 });
+
+// ---------------------------------------------------------------------------
+// runPipeline — comment folding and terminal reply-check (lr-7c8d17, lr-fd56bc)
+//
+// Real runPipeline, real enrich/assess (against a local model stub), real
+// temp-file queue, stub adapter. Each row seeds at most one queue item, polls
+// one event, and asserts the list_comments volume, what the assessor saw, and
+// what the queue holds afterwards.
+// ---------------------------------------------------------------------------
+
+import { resolveItem as _resolveItem } from '../src/queue.js';
+import { startLlmStub, NEEDS_INFO_VERDICT } from './fixtures/llm-stub.js';
+
+const REPORTER = { user: { login: 'reporter', type: 'User' }, body: 'running console v2.3.4' };
+const BOT = { user: { login: 'clagentic-triage[bot]', type: 'Bot' }, body: 'Which version?' };
+const LONG_AGO = '2000-01-01T00:00:00Z';
+const FAR_FUTURE = '2099-01-01T00:00:00Z';
+
+const THREAD_ROWS = [
+  {
+    name: 'first poll with comment_count 1 folds the comment with its author (AC1)',
+    event: { comment_count: 1 }, comments: [REPORTER],
+    listCalls: 1, prompt: [/@reporter/, /v2\.3\.4/], fresh: 'awaiting_info',
+  },
+  {
+    name: 'comment_count 0 makes no list_comments call (AC2)',
+    event: { comment_count: 0 }, comments: [REPORTER],
+    listCalls: 0, prompt: [], notPrompt: [/v2\.3\.4/], fresh: 'awaiting_info',
+  },
+  {
+    name: 'pending awaiting_info item with a non-bot last comment is superseded and re-assessed (AC3)',
+    seed: { status: 'pending' }, poll: false, comments: [REPORTER],
+    listCalls: 1, prompt: [/@reporter/, /v2\.3\.4/], fresh: 'awaiting_info', old: 'superseded',
+  },
+  {
+    name: 'approved needs_changes item updated after resolution is re-assessed and linked, old entry unchanged (AC4)',
+    seed: { status: 'approved' }, event: { comment_count: 1, metadata: { updated_at: FAR_FUTURE } }, comments: [REPORTER],
+    listCalls: 1, prompt: [/@reporter/, /v2\.3\.4/], fresh: 'awaiting_info', old: 'approved', linked: true,
+  },
+  {
+    name: 'overridden needs_changes item is reply-checked the same way (AC4)',
+    seed: { status: 'overridden' }, event: { comment_count: 1, metadata: { updated_at: FAR_FUTURE } }, comments: [REPORTER],
+    listCalls: 1, prompt: [/v2\.3\.4/], fresh: 'awaiting_info', old: 'overridden', linked: true,
+  },
+  {
+    name: 'terminal item whose last comment is the bot enqueues nothing (AC5)',
+    seed: { status: 'approved' }, event: { comment_count: 2, metadata: { updated_at: FAR_FUTURE } }, comments: [REPORTER, BOT],
+    listCalls: 1, prompt: [], old: 'approved',
+  },
+  {
+    name: 'terminal item whose event is not updated after resolution makes no list_comments call (AC5)',
+    seed: { status: 'approved' }, event: { comment_count: 1, metadata: { updated_at: LONG_AGO } }, comments: [REPORTER],
+    listCalls: 0, prompt: [], old: 'approved',
+  },
+  {
+    name: 'a terminal item that already has a fresh pending entry is not reply-checked again',
+    seed: { status: 'approved', pendingAfter: true }, event: { comment_count: 1, metadata: { updated_at: FAR_FUTURE } }, comments: [REPORTER],
+    listCalls: 0, prompt: [], old: 'approved',
+  },
+];
+
+describe('runPipeline — comment folding and terminal reply-check', () => {
+  for (const row of THREAD_ROWS) {
+    it(row.name, async () => {
+      const stub = await startLlmStub(NEEDS_INFO_VERDICT);
+      try {
+        const config = makeConfig({
+          pending_queue: _tmpQueuePath(),
+          runner: 'openai-compatible',
+          runner_url: stub.url,
+          model: 'm',
+          github_token: () => null,
+        });
+        const parked = {
+          event: makeEvent({ id: 'owner/repo#328', number: 328, body: 'It does not work.' }),
+          assessment: makeAssessment({
+            verdict: 'needs_changes',
+            suggested_action: { classes: ['respond'], body: 'Which version?', dispatch_target: null, labels: [] },
+          }),
+        };
+        let seeded = null;
+        if (row.seed) {
+          seeded = await _enqueue(config, { ...parked, queue_reason: 'awaiting_info' });
+          if (row.seed.status !== 'pending') {
+            seeded = await _resolveItem(config, seeded.id, { action: row.seed.status, resolved_action_class: 'respond' });
+          }
+          if (row.seed.pendingAfter) {
+            await _enqueue(config, { ...parked, queue_reason: 'awaiting_approval' });
+          }
+        }
+        const before = await _readAll(config);
+
+        let listCalls = 0;
+        const adapter = makeAdapter({
+          list_comments: async () => { listCalls += 1; return row.comments; },
+        });
+        const polled = row.poll === false
+          ? []
+          : [makeEvent({ id: 'owner/repo#328', number: 328, body: 'It does not work.', ...row.event })];
+
+        const { errors } = await runPipeline(config, polled, adapter);
+
+        assert.equal(errors.length, 0);
+        assert.equal(listCalls, row.listCalls);
+        for (const re of row.prompt) assert.match(stub.prompts.join('\n'), re);
+        for (const re of row.notPrompt ?? []) assert.doesNotMatch(stub.prompts.join('\n'), re);
+
+        const after = await _readAll(config);
+        const fresh = after.filter((i) => !before.some((b) => b.id === i.id));
+        assert.equal(fresh.length, row.fresh ? 1 : 0);
+        if (row.fresh) {
+          assert.equal(fresh[0].queue_reason, row.fresh);
+          assert.equal(fresh[0].event.body, 'It does not work.', 'the queued record keeps the unfolded body');
+          if (row.linked) assert.equal(fresh[0].reassessed_from, seeded.id);
+        }
+        if (row.old) {
+          const old = after.find((i) => i.id === seeded.id);
+          assert.equal(old.status, row.old);
+          if (row.old !== 'superseded') assert.deepEqual(old, seeded, 'a resolved entry is never mutated');
+        }
+      } finally {
+        await stub.close();
+      }
+    });
+  }
+});

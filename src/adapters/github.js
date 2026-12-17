@@ -512,6 +512,9 @@ function _normalize(raw, repo, forceType = null, defaultBranch = null, webhookAc
     source: 'github',
     repo,
     number: raw.number,
+    // The provider's own comment count lets the pipeline skip list_comments for
+    // an item with no comments; absent (not 0) when the payload does not say.
+    ...(typeof raw.comments === 'number' ? { comment_count: raw.comments } : {}),
     metadata: {
       node_id: raw.node_id ?? '',
       labels: (raw.labels ?? []).map((l) => (typeof l === 'string' ? l : l.name)),
