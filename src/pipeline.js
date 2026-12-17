@@ -645,15 +645,18 @@ export async function runPipeline(config, events, adapter) {
   const queued = [];
   const errors = [];
 
-  // Build a set of event IDs to skip on this poll cycle:
+  // Build a set of event IDs to skip on this poll cycle. Every decision is made from the
+  // NEWEST queue entry for the event only (latestByEvent), so an older entry can never
+  // shadow a newer one (e.g. a human rejecting a fresh verdict re-opens the event):
   //   - 'pending': awaiting human review; don't re-assess.
   //   - 'approved': action already executed (or queued for execution); don't re-queue.
   //   - 'dispatched' records (a re-assessment that already executed): always skipped.
   //   - overridden needs_changes items: skipped too. Of the skipped resolved items, only
   //     those whose verdict is awaiting-info (approved, overridden or dispatched) are
   //     reply-checked below, instead of being re-assessed on every poll.
-  // Rejected items, and overridden items that are not needs_changes, ARE re-assessed —
-  // the human explicitly declined, so a re-opened or updated issue should be triaged fresh.
+  // A newest entry that is rejected, superseded, or overridden but not needs_changes
+  // means the event IS re-assessed — the human explicitly declined, so a re-opened or
+  // updated issue should be triaged fresh.
   //
   // lr-910ca2: 'pending' items with queue_reason 'awaiting_info' are the one
   // exception — they are NOT added to skipEventIds. Blanket-skipping them
@@ -677,6 +680,8 @@ export async function runPipeline(config, events, adapter) {
       if (item.event?.id) {
         latestByEvent.set(item.event.id, item);
       }
+    }
+    for (const item of latestByEvent.values()) {
       // 'dispatched' records a re-assessment that already executed; the event stays skipped.
       const parkedResolved =
         item.status === 'dispatched' || (item.status === 'overridden' && isAwaitingInfoVerdict(item.assessment));
@@ -686,6 +691,9 @@ export async function runPipeline(config, events, adapter) {
       if (item.status === 'pending' && item.queue_reason === 'awaiting_info') {
         if (item.event?.id) {
           awaitingInfoItems.push(item);
+          // Still pending, so the plain path must not re-assess it even when no reply
+          // qualifies this cycle; its event can be re-listed (updated_at bumps).
+          skipEventIds.add(item.event.id);
         }
         continue;
       }

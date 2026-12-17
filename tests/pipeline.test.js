@@ -1098,6 +1098,12 @@ const THREAD_ROWS = [
     listCalls: 1, assessCalls: 1, prompt: [], promptOnce: /running console v2\.3\.4/g, fresh: 'awaiting_info', old: 'superseded',
   },
   {
+    name: 'an older overridden entry does not shadow a newer rejected one: the event is re-assessed exactly once',
+    seed: { status: 'overridden' }, event: { comment_count: 1, metadata: { updated_at: FAR_FUTURE } }, comments: [REPORTER_NEW],
+    rejectNewestAfterFirst: true,
+    polls: 3, listCalls: 3, assessCalls: 2, freshCount: 2, fresh: 'awaiting_info', prompt: [/v2\.3\.4/], old: 'overridden',
+  },
+  {
     name: 'a second question/reply round reassesses with both replies in the input',
     seed: { status: 'pending' }, poll: false, polls: 2, comments: [REPORTER],
     between: [BOT, { id: 105, user: { login: 'reporter', type: 'User' }, body: 'second answer gamma', created_at: '2026-12-05T00:00:00Z' }],
@@ -1186,6 +1192,10 @@ describe('runPipeline — comment folding and terminal reply-check', () => {
           ({ errors } = await runPipeline(config, polled, adapter));
           assert.equal(errors.length, 0);
           if (poll === 0) thread.push(...(row.between ?? []));
+          if (poll === 0 && row.rejectNewestAfterFirst) {
+            const newest = (await _readAll(config)).at(-1);
+            await _resolveItem(config, newest.id, { action: 'rejected' });
+          }
         }
 
         assert.equal(listCalls, row.listCalls);
