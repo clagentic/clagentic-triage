@@ -1036,6 +1036,11 @@ const DISPATCH_VERDICT = {
   reasoning: 'Answered.',
   suggested_action: { classes: ['respond'], body: 'Thanks, noted.', dispatch_target: null, labels: [] },
 };
+// Executes with no comment: the case where nothing in the thread shows it was consumed.
+const CLOSE_VERDICT = {
+  ...DISPATCH_VERDICT,
+  suggested_action: { classes: ['close'], body: null, dispatch_target: null, labels: [] },
+};
 const BOT = { user: { login: 'clagentic-triage[bot]', type: 'Bot' }, body: 'Which version?' };
 const LONG_AGO = '2000-01-01T00:00:00Z';
 const FAR_FUTURE = '2099-01-01T00:00:00Z';
@@ -1085,7 +1090,13 @@ const THREAD_ROWS = [
     name: 'a terminal item whose fresh verdict dispatches and a second updated poll make exactly one reassessment',
     seed: { status: 'approved' }, event: { comment_count: 1, metadata: { updated_at: FAR_FUTURE } }, comments: [REPORTER_NEW],
     verdict: DISPATCH_VERDICT, autoApprove: ['respond'], botReplies: true,
-    polls: 2, listCalls: 2, assessCalls: 1, prompt: [/v2\.3\.4/], old: 'approved',
+    polls: 2, listCalls: 1, assessCalls: 1, prompt: [/v2\.3\.4/], old: 'approved', freshStatus: 'dispatched',
+  },
+  {
+    name: 'a terminal item whose fresh verdict executes with no comment and no enqueue is recorded, so a second updated poll assesses nothing',
+    seed: { status: 'approved' }, event: { comment_count: 1, metadata: { updated_at: FAR_FUTURE } }, comments: [REPORTER_NEW],
+    verdict: CLOSE_VERDICT, autoApprove: ['close'],
+    polls: 2, listCalls: 1, assessCalls: 1, prompt: [/v2\.3\.4/], old: 'approved', freshStatus: 'dispatched',
   },
   {
     name: 'terminal item whose last comment is the bot enqueues nothing (AC5)',
@@ -1160,7 +1171,12 @@ describe('runPipeline — comment folding and terminal reply-check', () => {
 
         const after = await _readAll(config);
         const fresh = after.filter((i) => !before.some((b) => b.id === i.id));
-        assert.equal(fresh.length, row.fresh ? 1 : 0);
+        assert.equal(fresh.length, row.fresh || row.freshStatus ? 1 : 0);
+        if (row.freshStatus) {
+          assert.equal(fresh[0].status, row.freshStatus);
+          assert.equal(fresh[0].reassessed_from, seeded.id);
+          assert.equal(fresh[0].consumed_comment.id, row.comments.at(-1).id);
+        }
         if (row.fresh) {
           assert.equal(fresh[0].queue_reason, row.fresh);
           assert.equal(fresh[0].event.body, 'It does not work.', 'the queued record keeps the unfolded body');

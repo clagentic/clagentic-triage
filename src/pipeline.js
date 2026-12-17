@@ -406,6 +406,8 @@ export async function processEvent(config, event, adapter, { comments = null, re
     // assessment sees information supplied in a comment (not only the body).
     // list_comments is skipped when the provider reports no comments.
     const thread = comments ?? (await _fetchThread(config, event, adapter));
+    // Taken before any action runs: a comment the action itself posts is not consumed input.
+    const consumedComment = consumedCommentMarker(thread);
     const assessableEvent = thread.length > 0 ? foldCommentsIntoEvent(event, thread) : event;
 
     // Stage 1: Enrich
@@ -476,7 +478,7 @@ export async function processEvent(config, event, adapter, { comments = null, re
           assessment,
           queue_reason,
           reassessed_from: reassessedFrom,
-          consumed_comment: consumedCommentMarker(thread),
+          consumed_comment: consumedComment,
         });
       } catch (queueErr) {
         // Queue write failure is non-fatal; log and continue so the event is
@@ -526,7 +528,7 @@ export async function processEvent(config, event, adapter, { comments = null, re
           queue_reason: deferredQueueReason,
           dispatch_results,
           reassessed_from: reassessedFrom,
-          consumed_comment: consumedCommentMarker(thread),
+          consumed_comment: consumedComment,
         });
       } catch (queueErr) {
         console.warn(`[pipeline] enqueue failed for event ${eventId}: ${queueErr.message}`);
@@ -550,6 +552,26 @@ export async function processEvent(config, event, adapter, { comments = null, re
       await _applyLabels(config, event, assessment, adapter, 'dispatched');
     } catch (labelErr) {
       console.warn(`[pipeline] label_item failed for event ${eventId}: ${labelErr.message}`);
+    }
+
+    // A re-assessment that executes at once leaves no queue entry, and an action
+    // like an approve posts no comment, so nothing would show the thread was
+    // consumed and every later updated poll would re-run it. Record a resolved
+    // entry carrying the marker and the link; it becomes the newest for the event.
+    if (reassessedFrom) {
+      try {
+        await enqueue(config, {
+          event: enrichedEvent,
+          assessment,
+          queue_reason: null,
+          reassessed_from: reassessedFrom,
+          consumed_comment: consumedComment,
+          resolved_status: 'dispatched',
+          resolved_action: actions_taken.join(','),
+        });
+      } catch (queueErr) {
+        console.warn(`[pipeline] could not record dispatched re-assessment for event ${eventId}: ${queueErr.message}`);
+      }
     }
 
     return {
@@ -595,7 +617,7 @@ export async function processEvent(config, event, adapter, { comments = null, re
  * @returns {boolean}
  */
 function _isReplyCheckableTerminal(item, event) {
-  if (!item || (item.status !== 'approved' && item.status !== 'overridden')) {
+  if (!item || !['approved', 'overridden', 'dispatched'].includes(item.status)) {
     return false;
   }
   if (!isAwaitingInfoVerdict(item.assessment)) {
@@ -651,7 +673,9 @@ export async function runPipeline(config, events, adapter) {
       if (item.event?.id) {
         latestByEvent.set(item.event.id, item);
       }
-      const parkedResolved = item.status === 'overridden' && isAwaitingInfoVerdict(item.assessment);
+      // 'dispatched' records a re-assessment that already executed; the event stays skipped.
+      const parkedResolved =
+        item.status === 'dispatched' || (item.status === 'overridden' && isAwaitingInfoVerdict(item.assessment));
       if (item.status !== 'pending' && item.status !== 'approved' && !parkedResolved) {
         continue;
       }
