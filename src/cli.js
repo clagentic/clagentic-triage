@@ -202,18 +202,20 @@ export async function loadAdapter(config) {
  *
  * @param {object} config
  * @param {object} item     - queue item ({ event, assessment })
- * @param {object} adapter
+ * @param {() => Promise<object>} getAdapter - resolves the adapter; called inside
+ *   the guarded step so a load failure also only warns
  * @returns {Promise<void>}
  */
-async function applyApprovedLabels(config, item, adapter) {
+async function applyApprovedLabels(config, item, getAdapter) {
   const labels = item.assessment?.suggested_action?.labels;
   if (!Array.isArray(labels) || labels.length === 0) {
     return;
   }
-  if (typeof adapter.label_item !== 'function' || typeof adapter.get_item_labels !== 'function') {
-    return;
-  }
   try {
+    const adapter = await getAdapter();
+    if (typeof adapter.label_item !== 'function' || typeof adapter.get_item_labels !== 'function') {
+      return;
+    }
     await _applyLabels(config, item.event, item.assessment, adapter, 'approved');
   } catch (e) {
     err(
@@ -593,7 +595,7 @@ async function cmdApprove(args, flags, deps = {}) {
     }
   }
 
-  await applyApprovedLabels(config, item, adapter);
+  await applyApprovedLabels(config, item, async () => adapter);
 
   const updated = await resolveItem(config, id, { action: 'approved', dispatch_results: dispatchResults });
   out(`Approved and dispatched: ${updated.id} (actions=${actionClasses.join(',') || '(none)'})`);
@@ -636,7 +638,7 @@ async function cmdOverride(args, flags, deps = {}) {
   }
 
   if (item) {
-    await applyApprovedLabels(config, item, await (deps.loadAdapter ?? loadAdapter)(config));
+    await applyApprovedLabels(config, item, () => (deps.loadAdapter ?? loadAdapter)(config));
   }
 
   const updated = await resolveItem(config, id, {

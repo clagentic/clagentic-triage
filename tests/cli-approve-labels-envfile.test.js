@@ -62,14 +62,19 @@ function stubAdapter({ current = [], labelError = null, omit = [] } = {}) {
   return { adapter, calls };
 }
 
-async function runMain(argv, adapter) {
+async function runMain(argv, adapter, loadError = null) {
   const errs = [];
   const origErr = process.stderr.write;
   const origOut = process.stdout.write;
   process.stderr.write = (s) => { errs.push(String(s)); return true; };
   process.stdout.write = () => true;
   try {
-    await main(['node', 'cli.js', ...argv], { loadAdapter: async () => adapter });
+    await main(['node', 'cli.js', ...argv], {
+      loadAdapter: async () => {
+        if (loadError) throw loadError;
+        return adapter;
+      },
+    });
   } finally {
     process.stderr.write = origErr;
     process.stdout.write = origOut;
@@ -126,6 +131,12 @@ const LABEL_ROWS = [
     labelError: new Error('boom'),
     expect: [['post_comment']], warn: /owner\/repo#7.*boom/,
   },
+  {
+    name: 'override: adapter load failure warns and the item still resolves',
+    command: 'override', classes: ['respond'], labels: ['kind/bug'],
+    loadError: new Error('load boom'),
+    expect: [], warn: /owner\/repo#7.*load boom/,
+  },
 ];
 
 describe('CLI approve/override label application', () => {
@@ -140,7 +151,7 @@ describe('CLI approve/override label application', () => {
         ? ['override', item.id, '--action', 'dispatch', '--config', configPath]
         : ['approve', item.id, '--config', configPath];
 
-      const stderr = await runMain(argv, adapter);
+      const stderr = await runMain(argv, adapter, row.loadError);
 
       assert.deepEqual(calls, row.expect);
       if (row.warn) assert.match(stderr, row.warn);
@@ -165,58 +176,67 @@ async function runBinary(args, env) {
   }
 }
 
+// The env file sets an invalid threshold: the config loader rejecting it proves
+// the loader saw the file's variable. `file: null` means the path does not exist.
+// node >= 22 itself scans argv for --env-file and exits 9 with its own message
+// before src/cli.js runs, so the flag form with a missing file asserts only a
+// non-zero exit (code: 'nonzero'); the variable form is always the CLI's (exit 1).
+const ENV_ROWS = [
+  {
+    name: 'flag: config loader sees a variable only the file provides (AC5)',
+    cmd: 'review', via: 'flag', file: `# comment\n${ENV_VAR_BAD}=not-a-number\n`,
+    code: 1, stderr: new RegExp(`${ENV_VAR_BAD} must be a number`),
+  },
+  {
+    name: 'CLAGENTIC_TRIAGE_ENV_FILE selects the file when no flag is given (AC5)',
+    cmd: 'review', via: 'var', file: `export ${ENV_VAR_BAD}="not-a-number"\n`,
+    code: 1, stderr: new RegExp(`${ENV_VAR_BAD} must be a number`),
+  },
+  {
+    name: 'a variable already set in the process env is not overwritten (AC5)',
+    cmd: 'review', via: 'flag', file: `${ENV_VAR_BAD}=not-a-number\n`,
+    env: { [ENV_VAR_BAD]: '0.5' }, code: 0,
+  },
+  {
+    name: 'missing file via flag exits non-zero naming the path (AC6)',
+    cmd: 'review', via: 'flag', file: null, code: 'nonzero', namesPath: true,
+  },
+  {
+    name: 'missing file via flag on help exits non-zero naming the path (AC6)',
+    cmd: 'help', via: 'flag', file: null, code: 'nonzero', namesPath: true,
+  },
+  {
+    name: 'missing file via variable exits 1 naming the path (AC6)',
+    cmd: 'review', via: 'var', file: null, code: 1, namesPath: true,
+  },
+  {
+    name: 'missing file via variable on help exits 1 naming the path (AC6)',
+    cmd: 'help', via: 'var', file: null, code: 1, namesPath: true,
+  },
+  {
+    name: 'no env file is read when neither flag nor variable is set',
+    cmd: 'review', via: 'none', file: null, code: 0,
+  },
+];
+
 describe('CLI --env-file / CLAGENTIC_TRIAGE_ENV_FILE', () => {
-  // The env file sets an invalid threshold: the loader rejecting it proves the
-  // loader saw the file's variable.
-  it('flag: config loader sees a variable only the file provides (AC5)', async () => {
-    const { dir, configPath } = await setup();
-    const envFile = join(dir, 'triage.env');
-    await writeFile(envFile, `# comment\n${ENV_VAR_BAD}=not-a-number\n`);
-    const r = await runBinary(['review', '--config', configPath, '--env-file', envFile], {});
-    assert.equal(r.code, 1);
-    assert.match(r.stderr, new RegExp(`${ENV_VAR_BAD} must be a number`));
-  });
+  for (const row of ENV_ROWS) {
+    it(row.name, async () => {
+      const { dir, configPath } = await setup();
+      const envFile = join(dir, 'triage.env');
+      if (row.file !== null) await writeFile(envFile, row.file);
 
-  it('CLAGENTIC_TRIAGE_ENV_FILE selects the file when no flag is given (AC5)', async () => {
-    const { dir, configPath } = await setup();
-    const envFile = join(dir, 'triage.env');
-    await writeFile(envFile, `export ${ENV_VAR_BAD}="not-a-number"\n`);
-    const r = await runBinary(['review', '--config', configPath], { CLAGENTIC_TRIAGE_ENV_FILE: envFile });
-    assert.equal(r.code, 1);
-    assert.match(r.stderr, new RegExp(`${ENV_VAR_BAD} must be a number`));
-  });
+      const args = [row.cmd, '--config', configPath];
+      const env = { ...row.env };
+      if (row.via === 'flag') args.push('--env-file', envFile);
+      if (row.via === 'var') env.CLAGENTIC_TRIAGE_ENV_FILE = envFile;
 
-  it('a variable already set in the process env is not overwritten (AC5)', async () => {
-    const { dir, configPath } = await setup();
-    const envFile = join(dir, 'triage.env');
-    await writeFile(envFile, `${ENV_VAR_BAD}=not-a-number\n`);
-    const r = await runBinary(
-      ['review', '--config', configPath, '--env-file', envFile],
-      { [ENV_VAR_BAD]: '0.5' },
-    );
-    assert.equal(r.code, 0, r.stderr);
-  });
+      const r = await runBinary(args, env);
 
-  // node >= 22 itself scans argv for --env-file and exits 9 with its own
-  // message before src/cli.js runs, so the exit code is only asserted non-zero
-  // for the flag form; the variable form is always handled by the CLI (exit 1).
-  it('a missing file exits non-zero naming the path (AC6)', async () => {
-    const { dir, configPath } = await setup();
-    const missing = join(dir, 'absent.env');
-    for (const cmd of ['review', 'help']) {
-      const r = await runBinary([cmd, '--config', configPath, '--env-file', missing], {});
-      assert.notEqual(r.code, 0, cmd);
-      assert.ok(r.stderr.includes(missing), `${cmd}: ${r.stderr}`);
-
-      const v = await runBinary([cmd, '--config', configPath], { CLAGENTIC_TRIAGE_ENV_FILE: missing });
-      assert.equal(v.code, 1, cmd);
-      assert.ok(v.stderr.includes(missing), `${cmd}: ${v.stderr}`);
-    }
-  });
-
-  it('no env file is read when neither flag nor variable is set', async () => {
-    const { configPath } = await setup();
-    const r = await runBinary(['review', '--config', configPath], {});
-    assert.equal(r.code, 0, r.stderr);
-  });
+      if (row.code === 'nonzero') assert.notEqual(r.code, 0, r.stderr);
+      else assert.equal(r.code, row.code, r.stderr);
+      if (row.stderr) assert.match(r.stderr, row.stderr);
+      if (row.namesPath) assert.ok(r.stderr.includes(envFile), r.stderr);
+    });
+  }
 });

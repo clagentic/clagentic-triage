@@ -24,7 +24,7 @@ exposure: internet
 # regulated records.
 data: internal
 
-# visibility: the repo is public (FSL-1.1-MIT, github.com/clagentic/clagentic-triage).
+# visibility: the repo is public (FSL-1.1-MIT, published openly).
 visibility: public
 
 # merge_control: .clagentic/loadout/config.yaml requires a clean verdict from the

@@ -142,12 +142,12 @@ to the working directory) and the key file resolve exactly as they do for the
 service:
 
 ```
-cd /opt/clagentic-triage
-sudo -u clagentic-triage node src/cli.js approve <id> --env-file /etc/clagentic-triage/triage.env
+cd "${CLAGENTIC_TRIAGE_INSTALL_DIR}"
+sudo -u "${CLAGENTIC_TRIAGE_RUN_USER}" node src/cli.js approve <id> --env-file "${CLAGENTIC_TRIAGE_ENV_FILE}"
 ```
 
-Substitute your `CLAGENTIC_TRIAGE_INSTALL_DIR`, `CLAGENTIC_TRIAGE_RUN_USER` and
-`CLAGENTIC_TRIAGE_ENV_FILE` values. `--env-file` works on every subcommand
+Use the values you installed with (see `deploy/.env.example` for the
+defaults). `--env-file` works on every subcommand
 (`review`, `approve`, `override`, `reject`, `state`, `run`, `watch`).
 
 - `CLAGENTIC_TRIAGE_ENV_FILE=<path>` in the environment does the same as the
