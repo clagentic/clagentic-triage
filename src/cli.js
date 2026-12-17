@@ -593,7 +593,9 @@ async function cmdRetriage(args, flags, deps = {}) {
   }
 
   const adapter = await (deps.loadAdapter ?? loadAdapter)(config);
-  const comments = await _fetchThread(config, item.event, adapter);
+  // The stored comment_count is from queue time; retriage is a forced re-check of
+  // the current thread, so it must never gate the fetch.
+  const comments = await _fetchThread(config, { ...item.event, comment_count: undefined }, adapter);
 
   const result = await processEvent(config, item.event, adapter, { comments, reassessedFrom: item.id });
   if (result.status === 'error') {

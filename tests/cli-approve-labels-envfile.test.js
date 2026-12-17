@@ -169,9 +169,9 @@ describe('CLI approve/override label application', () => {
 
 class ExitSignal extends Error {}
 
-async function seedItem(config, status, { labels = ['kind/bug', 'area/core'], classes = ['respond', 'dispatch'] } = {}) {
+async function seedItem(config, status, { labels = ['kind/bug', 'area/core'], classes = ['respond', 'dispatch'], event = EVENT } = {}) {
   let item = await enqueue(config, {
-    event: EVENT, assessment: assessment(labels, classes), queue_reason: 'awaiting_info',
+    event, assessment: assessment(labels, classes), queue_reason: 'awaiting_info',
   });
   if (status !== 'pending') {
     item = await resolveItem(config, item.id, { action: status, resolved_action_class: 'respond' });
@@ -246,6 +246,10 @@ describe('CLI retriage verb', () => {
   const ROWS = [
     { name: 'a pending item is re-assessed with the thread folded in and superseded (AC6)', status: 'pending', old: 'superseded' },
     { name: 'a terminal item is re-assessed with the thread folded in, left unchanged and linked (AC6)', status: 'approved', old: 'approved' },
+    {
+      name: 'an item queued with comment_count 0 still gets a reply posted since (AC6)',
+      status: 'pending', old: 'superseded', event: { ...EVENT, comment_count: 0 },
+    },
   ];
   for (const row of ROWS) {
     it(row.name, async () => {
@@ -254,7 +258,7 @@ describe('CLI retriage verb', () => {
       delete process.env.CLAGENTIC_TRIAGE_GITHUB_TOKEN;
       try {
         const { config, configPath } = await setup({ runner_url: stub.url });
-        const item = await seedItem(config, row.status);
+        const item = await seedItem(config, row.status, row.event ? { event: row.event } : {});
         const before = await readAll(config);
         const { adapter, calls } = stubAdapter();
         adapter.list_comments = async () => { calls.push(['list_comments']); return [REPLY]; };
