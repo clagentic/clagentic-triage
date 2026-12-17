@@ -373,7 +373,7 @@ async function _applyNeedsInfoLabel(config, event, adapter) {
  * @param {object} adapter
  * @returns {Promise<object[]>}
  */
-async function _fetchThread(config, event, adapter) {
+export async function _fetchThread(config, event, adapter) {
   if (typeof adapter.list_comments !== 'function' || event.comment_count === 0) {
     return [];
   }

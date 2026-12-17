@@ -11,7 +11,7 @@ import { argv } from 'node:process';
 import { fileURLToPath } from 'node:url';
 import { loadConfig, ConfigError } from './config/loader.js';
 import { listItems, readAll, resolveItem, getLifecycleState, QueueError } from './queue.js';
-import { runPipeline, processEvent, _applyLabels } from './pipeline.js';
+import { runPipeline, processEvent, _applyLabels, _fetchThread } from './pipeline.js';
 import { loadEnvFile, EnvFileError } from './env_file.js';
 import { startWebhookServer } from './webhooks/server.js';
 import { startStatusHookServer } from './status_hook.js';
@@ -593,9 +593,7 @@ async function cmdRetriage(args, flags, deps = {}) {
   }
 
   const adapter = await (deps.loadAdapter ?? loadAdapter)(config);
-  const comments = typeof adapter.list_comments === 'function'
-    ? await adapter.list_comments(config, item.event)
-    : [];
+  const comments = await _fetchThread(config, item.event, adapter);
 
   const result = await processEvent(config, item.event, adapter, { comments, reassessedFrom: item.id });
   if (result.status === 'error') {

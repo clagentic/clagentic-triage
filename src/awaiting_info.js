@@ -287,10 +287,14 @@ export function foldCommentsIntoEvent(event, comments) {
  * @param {object} deps
  * @param {(config: object, event: object, adapter: object) => Promise<object>} deps.enrich
  * @param {(config: object, enrichedEvent: object) => Promise<object>} deps.assess
+ * @param {object[]|null} [comments] - the thread the reply was found in. Every comment newer
+ *   than the item's consumed_comment marker (the whole thread when it has none) is folded,
+ *   since the fresh item's marker moves past all of them. Null folds only `reply`.
  * @returns {Promise<{ resolved_id: string, new_item: object|null, should_dispatch: boolean }>}
  */
-export async function reassessAwaitingInfoItem(config, adapter, item, reply, { enrich, assess }) {
-  const eventWithReply = foldCommentsIntoEvent(item.event, [reply]);
+export async function reassessAwaitingInfoItem(config, adapter, item, reply, { enrich, assess }, comments = null) {
+  const unseen = comments ? comments.filter((comment) => _isNewerThanMarker(comment, item)) : [];
+  const eventWithReply = foldCommentsIntoEvent(item.event, unseen.length > 0 ? unseen : [reply]);
 
   const enrichedEvent = await enrich(config, eventWithReply, adapter);
   const freshAssessment = await assess(config, enrichedEvent);
@@ -361,11 +365,12 @@ export async function processAwaitingInfoItems(config, adapter, awaitingInfoItem
 
   for (const item of awaitingInfoItems) {
     try {
-      const reply = await findQualifyingReply(config, adapter, item);
+      const comments = await adapter.list_comments(config, item.event);
+      const reply = qualifyingReplyFrom(comments, item);
       if (reply === null) {
         continue; // no reply yet — leave untouched for stale.js's idle timeline
       }
-      const result = await reassessAwaitingInfoItem(config, adapter, item, reply, { enrich, assess });
+      const result = await reassessAwaitingInfoItem(config, adapter, item, reply, { enrich, assess }, comments);
       reassessed.push(result);
     } catch (err) {
       console.warn(`[awaiting_info] re-assessment failed for item ${item.id}: ${err.message}`);

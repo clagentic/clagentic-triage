@@ -1082,6 +1082,16 @@ const THREAD_ROWS = [
     polls: 2, comments: [REPORTER_NEW], listCalls: 2, assessCalls: 1, prompt: [/v2\.3\.4/], fresh: 'awaiting_info', old: 'approved',
   },
   {
+    name: 'every comment newer than the item marker reaches the assessor, none older than it',
+    seed: { status: 'pending', marker: { id: 101, created_at: REPORTER.created_at } }, poll: false,
+    comments: [
+      REPORTER,
+      { id: 103, user: { login: 'alice', type: 'User' }, body: 'extra detail alpha', created_at: '2026-12-02T00:00:00Z' },
+      { id: 104, user: { login: 'bob', type: 'User' }, body: 'extra detail beta', created_at: '2026-12-03T00:00:00Z' },
+    ],
+    listCalls: 1, prompt: [/@alice[\s\S]*alpha/, /@bob[\s\S]*beta/], notPrompt: [/v2\.3\.4/], fresh: 'awaiting_info', old: 'superseded',
+  },
+  {
     name: 'an unmarked terminal item ignores a reply that predates its resolution',
     seed: { status: 'approved' }, event: { comment_count: 1, metadata: { updated_at: FAR_FUTURE } }, comments: [REPORTER],
     listCalls: 1, assessCalls: 0, prompt: [], old: 'approved',
@@ -1137,7 +1147,7 @@ describe('runPipeline — comment folding and terminal reply-check', () => {
         };
         let seeded = null;
         if (row.seed) {
-          seeded = await _enqueue(config, { ...parked, queue_reason: 'awaiting_info' });
+          seeded = await _enqueue(config, { ...parked, queue_reason: 'awaiting_info', consumed_comment: row.seed.marker ?? null });
           if (row.seed.status !== 'pending') {
             seeded = await _resolveItem(config, seeded.id, { action: row.seed.status, resolved_action_class: 'respond' });
           }
