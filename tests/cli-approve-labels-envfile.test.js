@@ -19,7 +19,8 @@ import { promisify } from 'node:util';
 import { fileURLToPath } from 'node:url';
 
 import { main } from '../src/cli.js';
-import { enqueue, readAll } from '../src/queue.js';
+import { enqueue, readAll, resolveItem } from '../src/queue.js';
+import { startLlmStub, NEEDS_INFO_VERDICT } from './fixtures/llm-stub.js';
 
 const execFileP = promisify(execFile);
 const CLI_PATH = fileURLToPath(new URL('../src/cli.js', import.meta.url));
@@ -157,6 +158,126 @@ describe('CLI approve/override label application', () => {
       if (row.warn) assert.match(stderr, row.warn);
       const [resolved] = await readAll(config);
       assert.notEqual(resolved.status, 'pending');
+    });
+  }
+});
+
+// ---------------------------------------------------------------------------
+// label / retriage verbs and the approve/override terminal-status check
+// (lr-7c8d17, lr-fd56bc, lr-72bcd5). Same main() entry, same stub adapter.
+// ---------------------------------------------------------------------------
+
+class ExitSignal extends Error {}
+
+async function seedItem(config, status, { labels = ['kind/bug', 'area/core'], classes = ['respond', 'dispatch'] } = {}) {
+  let item = await enqueue(config, {
+    event: EVENT, assessment: assessment(labels, classes), queue_reason: 'awaiting_info',
+  });
+  if (status !== 'pending') {
+    item = await resolveItem(config, item.id, { action: status, resolved_action_class: 'respond' });
+  }
+  return item;
+}
+
+const REPLY = { user: { login: 'reporter', type: 'User' }, body: 'running console v2.3.4' };
+const RESOLVED = ['approved', 'rejected', 'overridden', 'superseded'];
+
+const LABEL_VERB_ROWS = ['pending', ...RESOLVED].map((status) => ({
+  name: `label applies only the trusted-axis labels and leaves a ${status} item unchanged (AC7)`,
+  status, expect: [['label_item', ['kind/bug']]],
+}));
+
+describe('CLI label verb', () => {
+  for (const row of LABEL_VERB_ROWS) {
+    it(row.name, async () => {
+      const { config, configPath } = await setup({ label_auto_approve: ['kind'] });
+      const item = await seedItem(config, row.status);
+      const before = await readAll(config);
+      const { adapter, calls } = stubAdapter();
+
+      const stderr = await runMain(['label', item.id, '--config', configPath], adapter);
+
+      assert.equal(stderr, '');
+      assert.deepEqual(calls, row.expect, 'no post_comment, dispatch or other action');
+      assert.deepEqual(await readAll(config), before);
+    });
+  }
+});
+
+describe('CLI approve/override on a resolved item', () => {
+  for (const status of RESOLVED) {
+    for (const command of ['approve', 'override']) {
+      it(`${command} on a ${status} item exits non-zero naming the status before any adapter call (AC8)`, async () => {
+        const { config, configPath } = await setup();
+        const item = await seedItem(config, status);
+        const before = await readAll(config);
+        const { adapter, calls } = stubAdapter();
+        let loaded = false;
+        const argv = command === 'override'
+          ? ['override', item.id, '--action', 'dispatch', '--config', configPath]
+          : ['approve', item.id, '--config', configPath];
+
+        const origExit = process.exit;
+        let code = null;
+        process.exit = (c) => { code = c; throw new ExitSignal(`exit ${c}`); };
+        const errs = [];
+        const origErr = process.stderr.write;
+        process.stderr.write = (s) => { errs.push(String(s)); return true; };
+        try {
+          await main(['node', 'cli.js', ...argv], { loadAdapter: async () => { loaded = true; return adapter; } });
+        } catch (e) {
+          if (!(e instanceof ExitSignal)) throw e;
+        } finally {
+          process.exit = origExit;
+          process.stderr.write = origErr;
+        }
+
+        assert.equal(code, 1);
+        assert.match(errs.join(''), new RegExp(`status: ${status}`));
+        assert.equal(loaded, false, 'the adapter must not be loaded');
+        assert.deepEqual(calls, []);
+        assert.deepEqual(await readAll(config), before);
+      });
+    }
+  }
+});
+
+describe('CLI retriage verb', () => {
+  const ROWS = [
+    { name: 'a pending item is re-assessed with the thread folded in and superseded (AC6)', status: 'pending', old: 'superseded' },
+    { name: 'a terminal item is re-assessed with the thread folded in, left unchanged and linked (AC6)', status: 'approved', old: 'approved' },
+  ];
+  for (const row of ROWS) {
+    it(row.name, async () => {
+      const stub = await startLlmStub(NEEDS_INFO_VERDICT);
+      const savedToken = process.env.CLAGENTIC_TRIAGE_GITHUB_TOKEN;
+      delete process.env.CLAGENTIC_TRIAGE_GITHUB_TOKEN;
+      try {
+        const { config, configPath } = await setup({ runner_url: stub.url });
+        const item = await seedItem(config, row.status);
+        const before = await readAll(config);
+        const { adapter, calls } = stubAdapter();
+        adapter.list_comments = async () => { calls.push(['list_comments']); return [REPLY]; };
+
+        const stderr = await runMain(['retriage', item.id, '--config', configPath], adapter);
+
+        assert.doesNotMatch(stderr, /error|failed/i);
+        assert.match(stub.prompts.join('\n'), /@reporter[\s\S]*v2\.3\.4/);
+        assert.equal(calls.filter(([name]) => name === 'list_comments').length, 1);
+        assert.equal(calls.some(([name]) => name === 'post_comment'), false, 'retriage runs no action class');
+
+        const after = await readAll(config);
+        const old = after.find((i) => i.id === item.id);
+        assert.equal(old.status, row.old);
+        if (row.old === 'approved') assert.deepEqual(old, before[0]);
+        const fresh = after.filter((i) => i.id !== item.id);
+        assert.equal(fresh.length, 1);
+        assert.equal(fresh[0].status, 'pending');
+        assert.equal(fresh[0].reassessed_from, item.id);
+      } finally {
+        if (savedToken !== undefined) process.env.CLAGENTIC_TRIAGE_GITHUB_TOKEN = savedToken;
+        await stub.close();
+      }
     });
   }
 });

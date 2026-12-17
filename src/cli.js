@@ -523,6 +523,94 @@ async function cmdState(args, flags) {
   out(`${repo}#${number}: status=${status} (labels: ${labels.join(', ')})`);
 }
 
+/**
+ * Exit non-zero, naming the item's status, when it is not pending. approve and
+ * override run action classes (post, close, dispatch) before resolveItem would
+ * refuse a resolved item, so the check must come first or a resolved item's
+ * actions run a second time.
+ *
+ * @param {string} verb
+ * @param {object} item
+ */
+function refuseResolved(verb, item) {
+  if (item.status === 'pending') {
+    return;
+  }
+  err(
+    `clagentic-triage ${verb}: item ${item.id} is not pending (status: ${item.status}); ` +
+    `use 'clagentic-triage label ${item.id}' to re-apply its labels or ` +
+    `'clagentic-triage retriage ${item.id}' to assess it again`,
+  );
+  process.exit(1);
+}
+
+/**
+ * Apply a stored item's suggested labels, for an item in any status. Runs no
+ * action class and does not change the item: it is the mechanism for labels
+ * that were never applied to a resolved item.
+ */
+async function cmdLabel(args, flags, deps = {}) {
+  const id = args[0];
+  if (!id) {
+    err('Usage: clagentic-triage label <id> [--config <path>]');
+    process.exit(1);
+  }
+
+  const config = await getConfig(flags);
+  const item = (await readAll(config)).find((i) => i.id === id);
+  if (!item) {
+    err(`No item found with id: ${id}`);
+    process.exit(1);
+  }
+
+  const labels = item.assessment?.suggested_action?.labels;
+  if (!Array.isArray(labels) || labels.length === 0) {
+    out(`Nothing to label: ${item.id} has no suggested labels (status unchanged: ${item.status})`);
+    return;
+  }
+
+  await applyApprovedLabels(config, item, () => (deps.loadAdapter ?? loadAdapter)(config));
+  out(`Labelled: ${item.id} (labels=${labels.join(',')}; status unchanged: ${item.status})`);
+}
+
+/**
+ * Assess an item's event again with its current comments folded in, through
+ * the same construction the poll uses (processEvent). A pending item is then
+ * superseded; a resolved one is left as is and linked from the fresh item.
+ */
+async function cmdRetriage(args, flags, deps = {}) {
+  const id = args[0];
+  if (!id) {
+    err('Usage: clagentic-triage retriage <id> [--config <path>]');
+    process.exit(1);
+  }
+
+  const config = await getConfig(flags);
+  const item = (await readAll(config)).find((i) => i.id === id);
+  if (!item) {
+    err(`No item found with id: ${id}`);
+    process.exit(1);
+  }
+
+  const adapter = await (deps.loadAdapter ?? loadAdapter)(config);
+  const comments = typeof adapter.list_comments === 'function'
+    ? await adapter.list_comments(config, item.event)
+    : [];
+
+  const result = await processEvent(config, item.event, adapter, { comments, reassessedFrom: item.id });
+  if (result.status === 'error') {
+    err(`clagentic-triage retriage: assessment failed for ${item.id}: ${result.error}`);
+    process.exit(1);
+  }
+
+  let disposition = `left unchanged (status: ${item.status})`;
+  if (item.status === 'pending') {
+    await resolveItem(config, item.id, { action: 'superseded' });
+    disposition = 'superseded';
+  }
+  out(`Retriaged: ${item.id} -> ${result.status}${result.queue_reason ? ` (${result.queue_reason})` : ''}; old item ${disposition}`);
+}
+
 async function cmdApprove(args, flags, deps = {}) {
   const id = args[0];
   if (!id) {
@@ -540,6 +628,7 @@ async function cmdApprove(args, flags, deps = {}) {
     err(`No item found with id: ${id}`);
     process.exit(1);
   }
+  refuseResolved('approve', item);
 
   const adapter = await (deps.loadAdapter ?? loadAdapter)(config);
   const suggestedAction = item.assessment?.suggested_action ?? {};
@@ -624,6 +713,9 @@ async function cmdOverride(args, flags, deps = {}) {
   // rejected with a clear message instead of reaching adapter.approve_pr.
   const all = await readAll(config);
   const item = all.find((i) => i.id === id);
+  if (item) {
+    refuseResolved('override', item);
+  }
   if (item && !isActionClassValidForType(actionClass, item.event?.type)) {
     err(`clagentic-triage override: ${mismatchMessage(actionClass, item.event?.type)}`);
     process.exit(1);
@@ -689,6 +781,17 @@ Usage:
 
   clagentic-triage reject <id> [--config <path>]
     Reject a pending item.
+
+  clagentic-triage retriage <id> [--config <path>]
+    Assess the item's issue or PR again with its current comments folded in
+    and queue (or dispatch) the fresh verdict, which records this item's id.
+    A pending item is marked superseded; an approved, rejected, overridden or
+    superseded item is left unchanged.
+
+  clagentic-triage label <id> [--config <path>]
+    Apply the item's stored suggested labels (trusted-axis filter and
+    single-status rule as for approve), for an item in any status. Runs no
+    action class and does not change the item.
 
   clagentic-triage state <owner/repo> <number> [--config <path>]
     Report an issue's current lifecycle state, derived live from its
@@ -785,6 +888,14 @@ export async function main(argvIn = process.argv, deps = {}) {
 
       case 'reject':
         await cmdReject(args, flags);
+        break;
+
+      case 'retriage':
+        await cmdRetriage(args, flags, deps);
+        break;
+
+      case 'label':
+        await cmdLabel(args, flags, deps);
         break;
 
       case 'state':
