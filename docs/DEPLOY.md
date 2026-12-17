@@ -130,10 +130,47 @@ Set `CLAGENTIC_TRIAGE_FORCE_UPDATE=1` to bypass the gate and force a
 reinstall/restart regardless of state (e.g. to pick up an env file change
 that doesn't move HEAD).
 
-## Automated deploy (NAOMI post-merge)
+## Manual CLI operations
 
-`.crew/naomi.yaml` invokes `deploy/install.sh` in `post_merge_steps` after
-every merge to `main`. The invocation is host-agnostic — it does not SSH to
+The service gets its environment from the unit's `EnvironmentFile=`. A
+one-off `clagentic-triage review`, `approve`, `override` or `reject` run from a
+shell does not, so anything defined only in that file (for example
+`CLAGENTIC_TRIAGE_GITHUB_APP_PRIVATE_KEY_FILE`) is missing and `approve` fails
+to authenticate. Pass the same file with `--env-file`, from the install
+directory and as the service user so the queue (`.triage/pending.jsonl`, relative
+to the working directory) and the key file resolve exactly as they do for the
+service:
+
+```
+cd /opt/clagentic-triage
+sudo -u clagentic-triage node src/cli.js approve <id> --env-file /etc/clagentic-triage/triage.env
+```
+
+Substitute your `CLAGENTIC_TRIAGE_INSTALL_DIR`, `CLAGENTIC_TRIAGE_RUN_USER` and
+`CLAGENTIC_TRIAGE_ENV_FILE` values. `--env-file` works on every subcommand
+(`review`, `approve`, `override`, `reject`, `state`, `run`, `watch`).
+
+- `CLAGENTIC_TRIAGE_ENV_FILE=<path>` in the environment does the same as the
+  flag; the flag wins when both are given.
+- The file is read only when one of the two names it. There is no default path.
+- Variables already set in the calling environment are not overwritten.
+- A missing or unreadable file exits non-zero and names the path.
+- Format: `KEY=VALUE` lines, `#` comments, optional matching quotes around the
+  value. Multi-line values are not supported; point
+  `CLAGENTIC_TRIAGE_GITHUB_APP_PRIVATE_KEY_FILE` at the PEM file instead.
+
+`approve` and `override` apply the assessment's suggested labels after the
+action classes run, regardless of `auto_label` (an operator decision is not a
+queued suggestion). A label failure prints a warning and does not undo the
+executed actions or stop the item from resolving.
+
+## Automated deploy (post-merge)
+
+`.clagentic/loadout/config.yaml` runs `deploy/install.sh` from
+`merge.post_merge_steps` after every merge to `main` (with `on_failure: fail`,
+so a failed deploy fails the merge step loudly). The legacy
+`post_merge_steps` block in `.crew/naomi.yaml` is inert for this repo and is
+not read. The invocation is host-agnostic — it does not SSH to
 any named machine. Instead it assumes `deploy/install.sh` is being run
 *on* the deploy host (e.g. by a runner/agent that already has a shell on
 that host, or by a scheduled job on the host itself that periodically
