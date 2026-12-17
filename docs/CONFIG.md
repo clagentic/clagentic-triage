@@ -201,6 +201,9 @@ scoped and are not subject to this check.
 
 Default: `false`. When `true`, labels suggested by the LLM are applied to
 queued items immediately (without waiting for human approval of the full action).
+It does not gate `clagentic-triage approve` / `override`: an operator decision
+always applies the item's suggested labels (through the same trusted-axis filter
+and single-status rule), and a label failure only warns.
 
 ### `label_auto_approve` (T10, lr-9e35)
 
@@ -508,6 +511,7 @@ posting a second warning.
 
 | Variable | Config key | Notes |
 |---|---|---|
+| `CLAGENTIC_TRIAGE_ENV_FILE` | *(none)* | Path to a `KEY=VALUE` file loaded into the environment before config loads, for every subcommand. Same as the global `--env-file <path>` flag (the flag wins). Variables already set are not overwritten; a missing or unreadable file exits non-zero. No default path. See `docs/DEPLOY.md` "Manual CLI operations". |
 | `CLAGENTIC_TRIAGE_ADAPTER` | `source.adapter` | |
 | `CLAGENTIC_TRIAGE_ORG` | `source.org` | |
 | `CLAGENTIC_TRIAGE_REPOS` | `source.repos` | comma-separated |

@@ -11,7 +11,8 @@ import { argv } from 'node:process';
 import { fileURLToPath } from 'node:url';
 import { loadConfig, ConfigError } from './config/loader.js';
 import { listItems, readAll, resolveItem, getLifecycleState, QueueError } from './queue.js';
-import { runPipeline, processEvent } from './pipeline.js';
+import { runPipeline, processEvent, _applyLabels } from './pipeline.js';
+import { loadEnvFile, EnvFileError } from './env_file.js';
 import { startWebhookServer } from './webhooks/server.js';
 import { startStatusHookServer } from './status_hook.js';
 import { dispatch } from './dispatchers/index.js';
@@ -187,6 +188,40 @@ function formatItem(item) {
 export async function loadAdapter(config) {
   const adapterModule = await import(`./adapters/${config.source.adapter}.js`);
   return { ...adapterModule };
+}
+
+/**
+ * Apply an operator-approved item's assessed labels through the pipeline's
+ * single label path (_applyLabels: trusted-axis filter + enforceSingleStatus).
+ *
+ * An operator decision is not gated by config.auto_label — that gate only
+ * governs labels applied to a queued item before anyone has looked at it, so
+ * resultStatus 'approved' bypasses it. Runs after the action classes, and a
+ * label failure only warns: the actions already executed cannot be undone and
+ * the item must still resolve.
+ *
+ * @param {object} config
+ * @param {object} item     - queue item ({ event, assessment })
+ * @param {() => Promise<object>} getAdapter - resolves the adapter; called inside
+ *   the guarded step so a load failure also only warns
+ * @returns {Promise<void>}
+ */
+async function applyApprovedLabels(config, item, getAdapter) {
+  const labels = item.assessment?.suggested_action?.labels;
+  if (!Array.isArray(labels) || labels.length === 0) {
+    return;
+  }
+  try {
+    const adapter = await getAdapter();
+    if (typeof adapter.label_item !== 'function' || typeof adapter.get_item_labels !== 'function') {
+      return;
+    }
+    await _applyLabels(config, item.event, item.assessment, adapter, 'approved');
+  } catch (e) {
+    err(
+      `[clagentic-triage] warning: labels not applied for event ${item.event?.id ?? '(unknown)'}: ${e.message}`,
+    );
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -488,7 +523,7 @@ async function cmdState(args, flags) {
   out(`${repo}#${number}: status=${status} (labels: ${labels.join(', ')})`);
 }
 
-async function cmdApprove(args, flags) {
+async function cmdApprove(args, flags, deps = {}) {
   const id = args[0];
   if (!id) {
     err('Usage: clagentic-triage approve <id> [--config <path>]');
@@ -506,7 +541,7 @@ async function cmdApprove(args, flags) {
     process.exit(1);
   }
 
-  const adapter = await loadAdapter(config);
+  const adapter = await (deps.loadAdapter ?? loadAdapter)(config);
   const suggestedAction = item.assessment?.suggested_action ?? {};
   // T7 (lr-f0f2): a held item may name more than one action class — execute
   // every one of them in order, same as the auto-approve path in pipeline.js.
@@ -560,11 +595,13 @@ async function cmdApprove(args, flags) {
     }
   }
 
+  await applyApprovedLabels(config, item, async () => adapter);
+
   const updated = await resolveItem(config, id, { action: 'approved', dispatch_results: dispatchResults });
   out(`Approved and dispatched: ${updated.id} (actions=${actionClasses.join(',') || '(none)'})`);
 }
 
-async function cmdOverride(args, flags) {
+async function cmdOverride(args, flags, deps = {}) {
   const id = args[0];
   const actionClass = flags.get('action');
 
@@ -598,6 +635,10 @@ async function cmdOverride(args, flags) {
   let dispatchResults = null;
   if (actionClass === 'dispatch' && item) {
     dispatchResults = await dispatch(config, item.event, item.assessment);
+  }
+
+  if (item) {
+    await applyApprovedLabels(config, item, () => (deps.loadAdapter ?? loadAdapter)(config));
   }
 
   const updated = await resolveItem(config, id, {
@@ -636,10 +677,12 @@ Usage:
   clagentic-triage approve <id> [--config <path>]
     Approve a pending item. Rejects if any of its action classes are invalid
     for the item's event type (e.g. 'approve' on an issue) before taking any
-    action — see docs/ACTION_CLASSES.md.
+    action — see docs/ACTION_CLASSES.md. Then applies the assessment's
+    suggested labels (not gated by auto_label); a label failure warns only.
 
   clagentic-triage override <id> --action <class> [--config <path>]
-    Override the suggested action. <class>: respond, close, request_changes, dispatch, escalate, approve
+    Override the suggested action; also applies the suggested labels as approve does.
+    <class>: respond, close, request_changes, dispatch, escalate, approve
     Valid classes for issues: ${validClassesForType('issue').join(', ')}
     Valid classes for PRs:    ${validClassesForType('pr').join(', ')}
     ('approve' and 'request_changes' are PR-only — see docs/ACTION_CLASSES.md)
@@ -654,7 +697,14 @@ Usage:
   clagentic-triage help
     Print this usage message.
 
+Global flags:
+  --env-file <path>   Load KEY=VALUE lines from <path> into the environment before
+                      config loads, for any subcommand. Variables already set are
+                      not overwritten. A missing or unreadable file exits non-zero.
+                      Same as setting CLAGENTIC_TRIAGE_ENV_FILE. No default path.
+
 Environment:
+  CLAGENTIC_TRIAGE_ENV_FILE            Env file to load (same as --env-file; the flag wins)
   CLAGENTIC_TRIAGE_GITHUB_TOKEN        GitHub personal access token
   CLAGENTIC_TRIAGE_ADAPTER             Source adapter (github, gitlab, forgejo)
   CLAGENTIC_TRIAGE_ORG                 GitHub org to watch
@@ -676,10 +726,42 @@ Config file: ~/.config/clagentic/triage/config.json or triage.config.json in cwd
 // Main
 // ---------------------------------------------------------------------------
 
-async function main() {
-  const { command, args, flags } = parseArgv(process.argv);
+/**
+ * Resolve the env file for this invocation: --env-file wins over
+ * CLAGENTIC_TRIAGE_ENV_FILE. No default path is ever read implicitly.
+ *
+ * @param {Map<string,string|boolean>} flags
+ * @returns {string|null}
+ */
+function resolveEnvFilePath(flags) {
+  const flag = flags.get('env-file');
+  if (flag === true) {
+    throw new EnvFileError('--env-file requires a path');
+  }
+  if (typeof flag === 'string') {
+    return flag;
+  }
+  const fromEnv = process.env.CLAGENTIC_TRIAGE_ENV_FILE;
+  return fromEnv ? fromEnv : null;
+}
+
+/**
+ * CLI entry. Exported with an injectable adapter loader so the approve/override
+ * paths can be driven through the real argument parser in tests.
+ *
+ * @param {string[]} [argvIn]
+ * @param {{ loadAdapter?: (config: object) => Promise<object> }} [deps]
+ */
+export async function main(argvIn = process.argv, deps = {}) {
+  const { command, args, flags } = parseArgv(argvIn);
 
   try {
+    // Before any config load, so every subcommand sees the file's variables.
+    const envFilePath = resolveEnvFilePath(flags);
+    if (envFilePath !== null) {
+      loadEnvFile(envFilePath);
+    }
+
     switch (command) {
       case 'watch':
         await cmdWatch(flags);
@@ -694,11 +776,11 @@ async function main() {
         break;
 
       case 'approve':
-        await cmdApprove(args, flags);
+        await cmdApprove(args, flags, deps);
         break;
 
       case 'override':
-        await cmdOverride(args, flags);
+        await cmdOverride(args, flags, deps);
         break;
 
       case 'reject':
@@ -717,6 +799,8 @@ async function main() {
   } catch (e) {
     if (e instanceof ConfigError) {
       err(`[clagentic-triage] config error: ${e.message}`);
+    } else if (e instanceof EnvFileError) {
+      err(`[clagentic-triage] env file error: ${e.message}`);
     } else if (e instanceof QueueError) {
       err(`[clagentic-triage] queue error: ${e.message} (${e.code})`);
     } else {

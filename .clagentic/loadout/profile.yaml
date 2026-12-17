@@ -1,0 +1,36 @@
+# Repo profile for clagentic-triage. Facts true for any user of this tool.
+class: released-tool
+paths:
+  ".crew/**": {class: internal}
+
+# test: node's built-in runner, which discovers tests/*.test.js with no arguments
+# (works on the node >= 20 engines floor). No dependency graph tool is configured,
+# so impacted runs the whole suite and files runs the paths given.
+test:
+  full: [node, --test, --test-reporter=junit, "--test-reporter-destination={junit}"]
+  impacted: [node, --test, --test-reporter=junit, "--test-reporter-destination={junit}"]
+  files: [node, --test, --test-reporter=junit, "--test-reporter-destination={junit}"]
+  base: main
+  timeout_seconds: 900
+
+# exposure: the optional webhook server (src/webhooks/server.js) receives GitHub
+# deliveries from the internet through an operator-run reverse proxy; it binds
+# 127.0.0.1 and authenticates every request with an HMAC secret. Treated as
+# internet-exposed because that is the documented deployment for webhooks.
+exposure: internet
+
+# data: it reads issue and PR text from the watched org's repos (which may be
+# private) and holds a GitHub token or App key, but processes no customer or
+# regulated records.
+data: internal
+
+# visibility: the repo is public (FSL-1.1-MIT, published openly).
+visibility: public
+
+# merge_control: .clagentic/loadout/config.yaml requires a clean verdict from the
+# reviewer role (merge.required_reviewer_roles) before merge; there is no
+# CODEOWNERS file, so code-owner review is not required.
+merge_control: review_required
+
+# confirmed_at: date these posture values were last checked against the code and docs.
+confirmed_at: 2026-12-17

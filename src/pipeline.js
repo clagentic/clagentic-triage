@@ -269,7 +269,9 @@ function _filterTrustedAxisLabels(config, labels) {
  * @param {object} event
  * @param {object} assessment
  * @param {object} adapter
- * @param {'dispatched'|'queued'} resultStatus
+ * @param {'dispatched'|'queued'|'approved'} resultStatus - only 'queued' is
+ *   gated by config.auto_label; 'approved' (operator approve/override from
+ *   src/cli.js) and 'dispatched' apply unconditionally
  * @returns {Promise<void>}
  */
 export async function _applyLabels(config, event, assessment, adapter, resultStatus) {
