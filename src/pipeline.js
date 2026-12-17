@@ -658,13 +658,12 @@ export async function runPipeline(config, events, adapter) {
   // means the event IS re-assessed — the human explicitly declined, so a re-opened or
   // updated issue should be triaged fresh.
   //
-  // lr-910ca2: 'pending' items with queue_reason 'awaiting_info' are the one
-  // exception — they are NOT added to skipEventIds. Blanket-skipping them
-  // was exactly the bug this task fixes (a clarifying-question reply never
-  // got looked at again). Instead they are scanned separately, below, for a
-  // qualifying reply — scoped to only awaiting_info items so this does not
-  // grow the per-poll adapter.list_comments call volume to the full
-  // open-issue set (rate-limit sensitive; see lr-b3a052).
+  // lr-910ca2: 'pending' items with queue_reason 'awaiting_info' are skipped like
+  // any pending item, but a skip alone was exactly the bug this task fixes (a
+  // clarifying-question reply never got looked at again). They are also scanned
+  // separately, below, for a qualifying reply — scoped to only awaiting_info
+  // items so this does not grow the per-poll adapter.list_comments call volume
+  // to the full open-issue set (rate-limit sensitive; see lr-b3a052).
   //
   // lr-fd56bc: a resolved (approved/overridden) item that parked a clarifying
   // question is also skipped here and reply-checked below, only when this
