@@ -82,7 +82,7 @@ function makeRawPr(overrides = {}) {
  * Build a minimal config object that mirrors what loader.js produces.
  */
 function makeConfig(overrides = {}) {
-  const token = overrides._token ?? 'ghp_testtoken';
+  const token = '_token' in overrides ? overrides._token : 'ghp_testtoken';
   delete overrides._token;
 
   return {
@@ -1266,6 +1266,7 @@ describe('list_merged_prs', () => {
   });
 
   it('returns empty array when no token is configured', async () => {
+    globalThis.fetch = async () => { throw new Error('unexpected network call without a token'); };
     const config = makeConfig({ _token: null });
     const events = await list_merged_prs(config, 'example/repo');
     assert.deepEqual(events, []);
@@ -1300,6 +1301,7 @@ describe('list_releases', () => {
   });
 
   it('returns empty array when no token is configured', async () => {
+    globalThis.fetch = async () => { throw new Error('unexpected network call without a token'); };
     const config = makeConfig({ _token: null });
     const events = await list_releases(config, 'example/repo');
     assert.deepEqual(events, []);
@@ -1331,6 +1333,7 @@ describe('list_open_prs', () => {
   });
 
   it('returns empty array when no token is configured', async () => {
+    globalThis.fetch = async () => { throw new Error('unexpected network call without a token'); };
     const config = makeConfig({ _token: null });
     const events = await list_open_prs(config, 'example/repo');
     assert.deepEqual(events, []);
