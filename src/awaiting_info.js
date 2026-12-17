@@ -260,10 +260,16 @@ export function qualifyingReplyFrom(comments, item = null) {
  * @returns {object} a new event; the input is not mutated
  */
 export function foldCommentsIntoEvent(event, comments) {
-  let body = event.body ?? '';
+  const original = event.body ?? '';
+  let body = original;
   for (const comment of comments) {
     const author = comment.user?.login ?? 'someone';
-    body += `\n\n---\nReply from @${author}:\n${comment.body ?? ''}`;
+    const block = `---\nReply from @${author}:\n${comment.body ?? ''}`;
+    // Items queued before the body was kept unfolded already carry their reply
+    // folded in; folding it again would show the assessor the reply twice.
+    if (!original.includes(block)) {
+      body += `\n\n${block}`;
+    }
   }
   return { ...event, body };
 }
@@ -287,14 +293,15 @@ export function foldCommentsIntoEvent(event, comments) {
  * @param {object} deps
  * @param {(config: object, event: object, adapter: object) => Promise<object>} deps.enrich
  * @param {(config: object, enrichedEvent: object) => Promise<object>} deps.assess
- * @param {object[]|null} [comments] - the thread the reply was found in. Every comment newer
- *   than the item's consumed_comment marker (the whole thread when it has none) is folded,
- *   since the fresh item's marker moves past all of them. Null folds only `reply`.
+ * @param {object[]|null} [comments] - the thread the reply was found in; all of it is folded.
+ *   Null folds only `reply`.
  * @returns {Promise<{ resolved_id: string, new_item: object|null, should_dispatch: boolean }>}
  */
 export async function reassessAwaitingInfoItem(config, adapter, item, reply, { enrich, assess }, comments = null) {
-  const unseen = comments ? comments.filter((comment) => _isNewerThanMarker(comment, item)) : [];
-  const eventWithReply = foldCommentsIntoEvent(item.event, unseen.length > 0 ? unseen : [reply]);
+  // The whole current thread is folded: the queued body is the unfolded original, so an
+  // earlier round's reply is only in the assessor's input if it is folded again here.
+  // The consumed_comment marker decides whether to reassess, never what the assessor sees.
+  const eventWithReply = foldCommentsIntoEvent(item.event, comments?.length > 0 ? comments : [reply]);
 
   const enrichedEvent = await enrich(config, eventWithReply, adapter);
   const freshAssessment = await assess(config, enrichedEvent);

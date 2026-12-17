@@ -1082,14 +1082,27 @@ const THREAD_ROWS = [
     polls: 2, comments: [REPORTER_NEW], listCalls: 2, assessCalls: 1, prompt: [/v2\.3\.4/], fresh: 'awaiting_info', old: 'approved',
   },
   {
-    name: 'every comment newer than the item marker reaches the assessor, none older than it',
+    name: 'the whole thread reaches the assessor, including comments before the item marker',
     seed: { status: 'pending', marker: { id: 101, created_at: REPORTER.created_at } }, poll: false,
     comments: [
       REPORTER,
       { id: 103, user: { login: 'alice', type: 'User' }, body: 'extra detail alpha', created_at: '2026-12-02T00:00:00Z' },
       { id: 104, user: { login: 'bob', type: 'User' }, body: 'extra detail beta', created_at: '2026-12-03T00:00:00Z' },
     ],
-    listCalls: 1, prompt: [/@alice[\s\S]*alpha/, /@bob[\s\S]*beta/], notPrompt: [/v2\.3\.4/], fresh: 'awaiting_info', old: 'superseded',
+    listCalls: 1, prompt: [/v2\.3\.4[\s\S]*@alice[\s\S]*alpha[\s\S]*@bob[\s\S]*beta/], fresh: 'awaiting_info', old: 'superseded',
+  },
+  {
+    name: 'a legacy item whose body already carries the folded reply sees that reply once',
+    seed: { status: 'pending', body: 'It does not work.\n\n---\nReply from @reporter:\nrunning console v2.3.4' },
+    poll: false, comments: [REPORTER],
+    listCalls: 1, assessCalls: 1, prompt: [], promptOnce: /running console v2\.3\.4/g, fresh: 'awaiting_info', old: 'superseded',
+  },
+  {
+    name: 'a second question/reply round reassesses with both replies in the input',
+    seed: { status: 'pending' }, poll: false, polls: 2, comments: [REPORTER],
+    between: [BOT, { id: 105, user: { login: 'reporter', type: 'User' }, body: 'second answer gamma', created_at: '2026-12-05T00:00:00Z' }],
+    listCalls: 2, assessCalls: 2, freshCount: 2, fresh: 'awaiting_info', prompt: [/v2\.3\.4/],
+    lastPrompt: [/v2\.3\.4[\s\S]*gamma/], old: 'superseded',
   },
   {
     name: 'an unmarked terminal item ignores a reply that predates its resolution',
@@ -1139,7 +1152,7 @@ describe('runPipeline — comment folding and terminal reply-check', () => {
           github_token: () => null,
         });
         const parked = {
-          event: makeEvent({ id: 'owner/repo#328', number: 328, body: 'It does not work.' }),
+          event: makeEvent({ id: 'owner/repo#328', number: 328, body: row.seed?.body ?? 'It does not work.' }),
           assessment: makeAssessment({
             verdict: 'needs_changes',
             suggested_action: { classes: ['respond'], body: 'Which version?', dispatch_target: null, labels: [] },
@@ -1172,16 +1185,19 @@ describe('runPipeline — comment folding and terminal reply-check', () => {
         for (let poll = 0; poll < (row.polls ?? 1); poll += 1) {
           ({ errors } = await runPipeline(config, polled, adapter));
           assert.equal(errors.length, 0);
+          if (poll === 0) thread.push(...(row.between ?? []));
         }
 
         assert.equal(listCalls, row.listCalls);
+        for (const re of row.lastPrompt ?? []) assert.match(stub.prompts.at(-1), re);
+        if (row.promptOnce) assert.equal((stub.prompts[0].match(row.promptOnce) ?? []).length, 1);
         if (row.assessCalls !== undefined) assert.equal(stub.prompts.length, row.assessCalls);
         for (const re of row.prompt) assert.match(stub.prompts.join('\n'), re);
         for (const re of row.notPrompt ?? []) assert.doesNotMatch(stub.prompts.join('\n'), re);
 
         const after = await _readAll(config);
         const fresh = after.filter((i) => !before.some((b) => b.id === i.id));
-        assert.equal(fresh.length, row.fresh || row.freshStatus ? 1 : 0);
+        assert.equal(fresh.length, row.freshCount ?? (row.fresh || row.freshStatus ? 1 : 0));
         if (row.freshStatus) {
           assert.equal(fresh[0].status, row.freshStatus);
           assert.equal(fresh[0].reassessed_from, seeded.id);
@@ -1189,7 +1205,7 @@ describe('runPipeline — comment folding and terminal reply-check', () => {
         }
         if (row.fresh) {
           assert.equal(fresh[0].queue_reason, row.fresh);
-          assert.equal(fresh[0].event.body, 'It does not work.', 'the queued record keeps the unfolded body');
+          assert.equal(fresh[0].event.body, row.seed?.body ?? 'It does not work.', 'the queued record keeps the stored body');
           if (row.linked) assert.equal(fresh[0].reassessed_from, seeded.id);
         }
         if (row.old) {

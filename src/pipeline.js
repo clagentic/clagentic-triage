@@ -648,8 +648,10 @@ export async function runPipeline(config, events, adapter) {
   // Build a set of event IDs to skip on this poll cycle:
   //   - 'pending': awaiting human review; don't re-assess.
   //   - 'approved': action already executed (or queued for execution); don't re-queue.
-  //   - 'dispatched' and overridden needs_changes items: skipped too, and reply-checked
-  //     below instead of being re-assessed on every poll.
+  //   - 'dispatched' records (a re-assessment that already executed): always skipped.
+  //   - overridden needs_changes items: skipped too. Of the skipped resolved items, only
+  //     those whose verdict is awaiting-info (approved, overridden or dispatched) are
+  //     reply-checked below, instead of being re-assessed on every poll.
   // Rejected items, and overridden items that are not needs_changes, ARE re-assessed —
   // the human explicitly declined, so a re-opened or updated issue should be triaged fresh.
   //
