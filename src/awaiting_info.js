@@ -205,14 +205,19 @@ export function consumedCommentMarker(comments) {
 }
 
 /**
- * True when `comment` is newer than the item's consumed-comment marker. An
- * item with no marker (queued before markers existed), or a comment/marker pair
- * with neither comparable ids nor timestamps, is treated as newer: today's
- * behaviour is kept rather than guessing.
+ * True when `comment` is newer than what the item has already seen. With a
+ * consumed-comment marker that is the marker. Without one, a resolved item
+ * has seen everything up to its resolved_at (a reply older than that was
+ * already in front of whoever resolved it), so the reply must postdate it;
+ * a pending item with no marker keeps today's behaviour. A pair with neither
+ * comparable ids nor timestamps is treated as newer rather than guessed at.
  */
-function _isNewerThanMarker(comment, marker) {
+function _isNewerThanMarker(comment, item) {
+  const marker = item?.consumed_comment;
   if (!marker) {
-    return true;
+    const commentAt = Date.parse(comment.created_at ?? '');
+    const resolvedAt = Date.parse(item?.resolved_at ?? '');
+    return Number.isFinite(commentAt) && Number.isFinite(resolvedAt) ? commentAt > resolvedAt : true;
   }
   if (typeof comment.id === 'number' && typeof marker.id === 'number') {
     return comment.id > marker.id;
@@ -240,7 +245,7 @@ export function qualifyingReplyFrom(comments, item = null) {
   if (last === null || !_isNonBotComment(last)) {
     return null;
   }
-  return _isNewerThanMarker(last, item?.consumed_comment) ? last : null;
+  return _isNewerThanMarker(last, item) ? last : null;
 }
 
 /**

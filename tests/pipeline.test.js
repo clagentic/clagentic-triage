@@ -1028,6 +1028,14 @@ import { resolveItem as _resolveItem } from '../src/queue.js';
 import { startLlmStub, NEEDS_INFO_VERDICT } from './fixtures/llm-stub.js';
 
 const REPORTER = { id: 101, user: { login: 'reporter', type: 'User' }, body: 'running console v2.3.4', created_at: '2026-12-01T00:00:00Z' };
+// A reply posted after any resolution in these rows (resolved_at is the test clock).
+const REPORTER_NEW = { ...REPORTER, id: 102, created_at: '2099-01-01T00:00:00Z' };
+const DISPATCH_VERDICT = {
+  verdict: 'accept',
+  confidence: 0.9,
+  reasoning: 'Answered.',
+  suggested_action: { classes: ['respond'], body: 'Thanks, noted.', dispatch_target: null, labels: [] },
+};
 const BOT = { user: { login: 'clagentic-triage[bot]', type: 'Bot' }, body: 'Which version?' };
 const LONG_AGO = '2000-01-01T00:00:00Z';
 const FAR_FUTURE = '2099-01-01T00:00:00Z';
@@ -1050,12 +1058,12 @@ const THREAD_ROWS = [
   },
   {
     name: 'approved needs_changes item updated after resolution is re-assessed and linked, old entry unchanged (AC4)',
-    seed: { status: 'approved' }, event: { comment_count: 1, metadata: { updated_at: FAR_FUTURE } }, comments: [REPORTER],
+    seed: { status: 'approved' }, event: { comment_count: 1, metadata: { updated_at: FAR_FUTURE } }, comments: [REPORTER_NEW],
     listCalls: 1, prompt: [/@reporter/, /v2\.3\.4/], fresh: 'awaiting_info', old: 'approved', linked: true,
   },
   {
     name: 'overridden needs_changes item is reply-checked the same way (AC4)',
-    seed: { status: 'overridden' }, event: { comment_count: 1, metadata: { updated_at: FAR_FUTURE } }, comments: [REPORTER],
+    seed: { status: 'overridden' }, event: { comment_count: 1, metadata: { updated_at: FAR_FUTURE } }, comments: [REPORTER_NEW],
     listCalls: 1, prompt: [/v2\.3\.4/], fresh: 'awaiting_info', old: 'overridden', linked: true,
   },
   {
@@ -1066,7 +1074,18 @@ const THREAD_ROWS = [
   {
     name: 'two polls over a resolved item thread produce exactly one reassessment (consumed-comment marker)',
     seed: { status: 'approved' }, event: { comment_count: 1, metadata: { updated_at: FAR_FUTURE } },
-    polls: 2, comments: [REPORTER], listCalls: 2, assessCalls: 1, prompt: [/v2\.3\.4/], fresh: 'awaiting_info', old: 'approved',
+    polls: 2, comments: [REPORTER_NEW], listCalls: 2, assessCalls: 1, prompt: [/v2\.3\.4/], fresh: 'awaiting_info', old: 'approved',
+  },
+  {
+    name: 'an unmarked terminal item ignores a reply that predates its resolution',
+    seed: { status: 'approved' }, event: { comment_count: 1, metadata: { updated_at: FAR_FUTURE } }, comments: [REPORTER],
+    listCalls: 1, assessCalls: 0, prompt: [], old: 'approved',
+  },
+  {
+    name: 'a terminal item whose fresh verdict dispatches and a second updated poll make exactly one reassessment',
+    seed: { status: 'approved' }, event: { comment_count: 1, metadata: { updated_at: FAR_FUTURE } }, comments: [REPORTER_NEW],
+    verdict: DISPATCH_VERDICT, autoApprove: ['respond'], botReplies: true,
+    polls: 2, listCalls: 2, assessCalls: 1, prompt: [/v2\.3\.4/], old: 'approved',
   },
   {
     name: 'terminal item whose last comment is the bot enqueues nothing (AC5)',
@@ -1088,9 +1107,10 @@ const THREAD_ROWS = [
 describe('runPipeline — comment folding and terminal reply-check', () => {
   for (const row of THREAD_ROWS) {
     it(row.name, async () => {
-      const stub = await startLlmStub(NEEDS_INFO_VERDICT);
+      const stub = await startLlmStub(row.verdict ?? NEEDS_INFO_VERDICT);
       try {
         const config = makeConfig({
+          auto_approve: row.autoApprove ?? [],
           pending_queue: _tmpQueuePath(),
           runner: 'openai-compatible',
           runner_url: stub.url,
@@ -1117,8 +1137,11 @@ describe('runPipeline — comment folding and terminal reply-check', () => {
         const before = await _readAll(config);
 
         let listCalls = 0;
+        // The thread is mutable so a dispatched respond lands in it, as on the provider.
+        const thread = [...row.comments];
         const adapter = makeAdapter({
-          list_comments: async () => { listCalls += 1; return row.comments; },
+          list_comments: async () => { listCalls += 1; return thread; },
+          post_comment: async () => { if (row.botReplies) thread.push(BOT); },
         });
         const polled = row.poll === false
           ? []
