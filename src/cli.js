@@ -10,7 +10,7 @@
 import { argv } from 'node:process';
 import { fileURLToPath } from 'node:url';
 import { loadConfig, ConfigError } from './config/loader.js';
-import { listItems, readAll, resolveItem, getLifecycleState, QueueError } from './queue.js';
+import { listItems, readAll, resolveItem, markItem, getLifecycleState, QueueError } from './queue.js';
 import { runPipeline, processEvent, _applyLabels, _fetchThread } from './pipeline.js';
 import { loadEnvFile, EnvFileError } from './env_file.js';
 import { startWebhookServer } from './webhooks/server.js';
@@ -216,7 +216,10 @@ async function applyApprovedLabels(config, item, getAdapter) {
     if (typeof adapter.label_item !== 'function' || typeof adapter.get_item_labels !== 'function') {
       return;
     }
-    await _applyLabels(config, item.event, item.assessment, adapter, 'approved');
+    if (await _applyLabels(config, item.event, item.assessment, adapter, 'approved')) {
+      // Recorded so the poll's backfill never re-applies what an operator decision applied.
+      await markItem(config, item.id, { labels_applied_at: new Date().toISOString() });
+    }
   } catch (e) {
     err(
       `[clagentic-triage] warning: labels not applied for event ${item.event?.id ?? '(unknown)'}: ${e.message}`,
