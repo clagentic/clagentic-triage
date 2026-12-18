@@ -7,11 +7,30 @@
  * Resolutions rewrite the full file — this is a local CLI tool where queue
  * sizes are small; the simplicity of full-rewrite beats the complexity of
  * random-access updates.
+ *
+ * Locking contract (single host, several processes: the watch service and CLI
+ * commands share one queue file):
+ *   - Every write (enqueue, resolveItem, markItem) runs inside withQueueLock,
+ *     so each append and each read-modify-write is serialised across processes.
+ *   - The lock is the sibling file `<queue>.lock`, created with an exclusive
+ *     open ('wx') and holding the owner pid, an owner token and the acquisition
+ *     time. Acquisition retries with bounded backoff until
+ *     `queue_lock_timeout_ms`, then throws QueueError 'lock_timeout'.
+ *   - A lock whose owner pid is dead, or that is older than
+ *     `queue_lock_stale_ms`, is broken with a warning. Breaking is
+ *     compare-then-unlink, so a tiny window remains in which two waiters break
+ *     the same stale lock; the loser's exclusive create still fails safely.
+ *   - The lock is released in `finally` on every path.
+ *   - Full rewrites write a temp file in the queue's directory and rename it
+ *     over the queue file, so a crash never truncates the queue and a reader
+ *     sees the whole old file or the whole new file.
+ *   - Readers (readAll, listItems) take no lock.
  */
 
-import { readFile, writeFile, mkdir } from 'fs/promises';
+import { readFile, writeFile, mkdir, open, rename, unlink, stat } from 'fs/promises';
 import { existsSync } from 'fs';
 import { dirname } from 'path';
+import { randomBytes } from 'crypto';
 import { resolveVocabulary, isStatusLabel } from './labels.js';
 
 // ---------------------------------------------------------------------------
@@ -161,7 +180,145 @@ async function readLines(filePath) {
 async function writeLines(filePath, items) {
   await mkdir(dirname(filePath), { recursive: true });
   const content = items.map((item) => JSON.stringify(item)).join('\n') + (items.length > 0 ? '\n' : '');
-  await writeFile(filePath, content, 'utf8');
+  const tmpPath = `${filePath}.${process.pid}.${randomBytes(4).toString('hex')}.tmp`;
+  try {
+    await writeFile(tmpPath, content, 'utf8');
+    await rename(tmpPath, filePath);
+  } catch (err) {
+    await unlink(tmpPath).catch(() => {});
+    throw err;
+  }
+}
+
+const DEFAULT_LOCK_TIMEOUT_MS = 10000;
+const DEFAULT_LOCK_STALE_MS = 60000;
+const LOCK_BACKOFF_START_MS = 10;
+const LOCK_BACKOFF_MAX_MS = 100;
+
+function sleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+/** True when a process with this pid exists (EPERM means it exists but is not ours). */
+function pidAlive(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return err.code === 'EPERM';
+  }
+}
+
+async function readLockOwner(lockPath) {
+  let raw;
+  try {
+    raw = await readFile(lockPath, 'utf8');
+  } catch (err) {
+    if (err.code === 'ENOENT') return null;
+    throw err;
+  }
+  try {
+    return { raw, info: JSON.parse(raw) };
+  } catch {
+    // An owner between open and write leaves an empty file; age decides then.
+    return { raw, info: null };
+  }
+}
+
+/**
+ * Break the lock when its owner is dead or it is older than staleMs. Returns
+ * true when the lock is gone (broken or already released) so the caller retries.
+ */
+async function breakIfStale(lockPath, staleMs) {
+  const owner = await readLockOwner(lockPath);
+  if (owner === null) return true;
+
+  let acquiredAt = owner.info ? Date.parse(owner.info.acquired_at) : NaN;
+  if (Number.isNaN(acquiredAt)) {
+    try {
+      acquiredAt = (await stat(lockPath)).mtimeMs;
+    } catch (err) {
+      if (err.code === 'ENOENT') return true;
+      throw err;
+    }
+  }
+  const dead = owner.info !== null && !pidAlive(owner.info.pid);
+  const old = Date.now() - acquiredAt > staleMs;
+  if (!dead && !old) return false;
+
+  // Only unlink the lock we judged stale, not one acquired since.
+  const again = await readLockOwner(lockPath);
+  if (again === null) return true;
+  if (again.raw !== owner.raw) return false;
+
+  const reason = dead ? `owner pid ${owner.info.pid} is not running` : `older than ${staleMs}ms`;
+  console.warn(`[queue] breaking stale lock ${lockPath}: ${reason}`);
+  await unlink(lockPath).catch((err) => {
+    if (err.code !== 'ENOENT') throw err;
+  });
+  return true;
+}
+
+/**
+ * Run fn while holding the queue's cross-process write lock (see the module
+ * header for the contract). Resolves to fn's result; fn's error propagates and
+ * the lock is released either way.
+ *
+ * @template T
+ * @param {string} filePath - queue file path
+ * @param {() => Promise<T>} fn
+ * @param {object} [config] - reads queue_lock_timeout_ms and queue_lock_stale_ms
+ * @returns {Promise<T>}
+ */
+async function withQueueLock(filePath, fn, config = {}) {
+  const timeoutMs = config.queue_lock_timeout_ms ?? DEFAULT_LOCK_TIMEOUT_MS;
+  const staleMs = config.queue_lock_stale_ms ?? DEFAULT_LOCK_STALE_MS;
+  const lockPath = `${filePath}.lock`;
+  const token = randomBytes(8).toString('hex');
+
+  await mkdir(dirname(filePath), { recursive: true });
+
+  const deadline = Date.now() + timeoutMs;
+  let delay = LOCK_BACKOFF_START_MS;
+  for (;;) {
+    let handle;
+    try {
+      handle = await open(lockPath, 'wx');
+    } catch (err) {
+      if (err.code !== 'EEXIST') throw err;
+      if (await breakIfStale(lockPath, staleMs)) continue;
+      if (Date.now() >= deadline) {
+        throw new QueueError(`Timed out after ${timeoutMs}ms waiting for queue lock ${lockPath}`, 'lock_timeout');
+      }
+      await sleep(delay + Math.floor(Math.random() * delay));
+      delay = Math.min(delay * 2, LOCK_BACKOFF_MAX_MS);
+      continue;
+    }
+    try {
+      // Stamped here, once the exclusive create has succeeded: a stamp taken
+      // before the wait loop would make a lock won after a long wait look aged.
+      const payload = JSON.stringify({ pid: process.pid, token, acquired_at: new Date().toISOString() });
+      await handle.writeFile(payload, 'utf8');
+    } catch (err) {
+      await handle.close().catch(() => {});
+      await unlink(lockPath).catch(() => {});
+      throw err;
+    }
+    await handle.close();
+    break;
+  }
+
+  try {
+    return await fn();
+  } finally {
+    // Release only a lock that is still ours; a stale-break by another process
+    // may have replaced it.
+    const owner = await readLockOwner(lockPath).catch(() => null);
+    if (owner?.info?.token === token) {
+      await unlink(lockPath).catch(() => {});
+    }
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -212,11 +369,9 @@ export async function enqueue(config, {
     ...(labels_applied_at ? { labels_applied_at } : {}),
   };
 
-  await mkdir(dirname(filePath), { recursive: true });
-
   // Append a single JSON line to the file.
   const line = JSON.stringify(item) + '\n';
-  await writeFile(filePath, line, { flag: 'a', encoding: 'utf8' });
+  await withQueueLock(filePath, () => writeFile(filePath, line, { flag: 'a', encoding: 'utf8' }), config);
 
   return item;
 }
@@ -260,33 +415,35 @@ export async function listItems(config, { status = ['pending'] } = {}) {
  */
 export async function resolveItem(config, id, { action, resolved_action_class = null, dispatch_results = null }) {
   const filePath = queuePath(config);
-  const items = await readLines(filePath);
+  return withQueueLock(filePath, async () => {
+    const items = await readLines(filePath);
 
-  const index = items.findIndex((item) => item.id === id);
-  if (index === -1) {
-    throw new QueueError(`Queue item not found: ${id}`, 'not_found');
-  }
+    const index = items.findIndex((item) => item.id === id);
+    if (index === -1) {
+      throw new QueueError(`Queue item not found: ${id}`, 'not_found');
+    }
 
-  const item = items[index];
-  if (item.status !== 'pending') {
-    throw new QueueError(
-      `Queue item ${id} is already resolved (status: ${item.status})`,
-      'already_resolved',
-    );
-  }
+    const item = items[index];
+    if (item.status !== 'pending') {
+      throw new QueueError(
+        `Queue item ${id} is already resolved (status: ${item.status})`,
+        'already_resolved',
+      );
+    }
 
-  const updated = {
-    ...item,
-    status: action,
-    resolved_at: new Date().toISOString(),
-    resolved_action: resolved_action_class,
-    dispatch_results,
-  };
+    const updated = {
+      ...item,
+      status: action,
+      resolved_at: new Date().toISOString(),
+      resolved_action: resolved_action_class,
+      dispatch_results,
+    };
 
-  items[index] = updated;
-  await writeLines(filePath, items);
+    items[index] = updated;
+    await writeLines(filePath, items);
 
-  return updated;
+    return updated;
+  }, config);
 }
 
 /** Bookkeeping fields markItem may set; nothing else on a record is writable through it. */
@@ -311,18 +468,20 @@ export async function markItem(config, id, fields) {
   }
 
   const filePath = queuePath(config);
-  const items = await readLines(filePath);
+  return withQueueLock(filePath, async () => {
+    const items = await readLines(filePath);
 
-  const index = items.findIndex((item) => item.id === id);
-  if (index === -1) {
-    throw new QueueError(`Queue item not found: ${id}`, 'not_found');
-  }
+    const index = items.findIndex((item) => item.id === id);
+    if (index === -1) {
+      throw new QueueError(`Queue item not found: ${id}`, 'not_found');
+    }
 
-  const updated = { ...items[index], ...fields };
-  items[index] = updated;
-  await writeLines(filePath, items);
+    const updated = { ...items[index], ...fields };
+    items[index] = updated;
+    await writeLines(filePath, items);
 
-  return updated;
+    return updated;
+  }, config);
 }
 
 // ---------------------------------------------------------------------------
