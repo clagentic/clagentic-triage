@@ -1128,6 +1128,30 @@ const THREAD_ROWS = [
     polls: 2, listCalls: 1, assessCalls: 1, prompt: [/v2\.3\.4/], old: 'approved', freshStatus: 'dispatched',
   },
   {
+    name: 'a pending awaiting_info item whose fresh verdict clears auto_approve executes once and records the consumed comment',
+    seed: { status: 'pending' }, poll: false, comments: [REPORTER],
+    verdict: DISPATCH_VERDICT, autoApprove: ['respond'], botReplies: true,
+    listCalls: 1, assessCalls: 1, acts: 1, prompt: [/v2\.3\.4/], old: 'superseded', freshStatus: 'dispatched',
+  },
+  {
+    name: 'the same item polled again after it executed makes no reassessment and no second execution',
+    seed: { status: 'pending' }, poll: false, comments: [REPORTER],
+    verdict: CLOSE_VERDICT, autoApprove: ['close'],
+    polls: 2, listCalls: 1, assessCalls: 1, acts: 1, prompt: [/v2\.3\.4/], old: 'superseded', freshStatus: 'dispatched',
+  },
+  {
+    name: 'a pending awaiting_info item whose fresh verdict does not clear auto_approve is queued with the unfolded body and consumed comment',
+    seed: { status: 'pending' }, poll: false, comments: [REPORTER],
+    verdict: DISPATCH_VERDICT, autoApprove: [],
+    listCalls: 1, assessCalls: 1, acts: 0, prompt: [/v2\.3\.4/], old: 'superseded', fresh: 'awaiting_approval', linked: true, consumedId: 101,
+  },
+  {
+    name: 'a pending item resolved by another path before the reply is processed backs off with no execution and no record',
+    seed: { status: 'pending' }, poll: false, comments: [REPORTER], raceResolve: true,
+    verdict: CLOSE_VERDICT, autoApprove: ['close'],
+    listCalls: 1, assessCalls: 0, acts: 0, prompt: [], old: 'overridden',
+  },
+  {
     name: 'terminal item whose last comment is the bot enqueues nothing (AC5)',
     seed: { status: 'approved' }, event: { comment_count: 2, metadata: { updated_at: FAR_FUTURE } }, comments: [REPORTER, BOT],
     listCalls: 1, prompt: [], old: 'approved',
@@ -1177,11 +1201,20 @@ describe('runPipeline — comment folding and terminal reply-check', () => {
         const before = await _readAll(config);
 
         let listCalls = 0;
+        let acts = 0;
         // The thread is mutable so a dispatched respond lands in it, as on the provider.
         const thread = [...row.comments];
         const adapter = makeAdapter({
-          list_comments: async () => { listCalls += 1; return thread; },
-          post_comment: async () => { if (row.botReplies) thread.push(BOT); },
+          list_comments: async () => {
+            listCalls += 1;
+            // Another path (a human or the idle sweep) resolves the item between the poll's read and the reply check.
+            if (row.raceResolve && listCalls === 1) {
+              await _resolveItem(config, seeded.id, { action: 'overridden', resolved_action_class: 'respond' });
+            }
+            return thread;
+          },
+          post_comment: async () => { acts += 1; if (row.botReplies) thread.push(BOT); },
+          close_item: async () => { acts += 1; },
         });
         const polled = row.poll === false
           ? []
@@ -1199,6 +1232,7 @@ describe('runPipeline — comment folding and terminal reply-check', () => {
         }
 
         assert.equal(listCalls, row.listCalls);
+        if (row.acts !== undefined) assert.equal(acts, row.acts, 'executed actions');
         for (const re of row.lastPrompt ?? []) assert.match(stub.prompts.at(-1), re);
         if (row.promptOnce) assert.equal((stub.prompts[0].match(row.promptOnce) ?? []).length, 1);
         if (row.assessCalls !== undefined) assert.equal(stub.prompts.length, row.assessCalls);
@@ -1217,11 +1251,12 @@ describe('runPipeline — comment folding and terminal reply-check', () => {
           assert.equal(fresh[0].queue_reason, row.fresh);
           assert.equal(fresh[0].event.body, row.seed?.body ?? 'It does not work.', 'the queued record keeps the stored body');
           if (row.linked) assert.equal(fresh[0].reassessed_from, seeded.id);
+          if (row.consumedId) assert.equal(fresh[0].consumed_comment.id, row.consumedId);
         }
         if (row.old) {
           const old = after.find((i) => i.id === seeded.id);
           assert.equal(old.status, row.old);
-          if (row.old !== 'superseded') assert.deepEqual(old, seeded, 'a resolved entry is never mutated');
+          if (row.old !== 'superseded' && !row.raceResolve) assert.deepEqual(old, seeded, 'a resolved entry is never mutated');
         }
       } finally {
         await stub.close();

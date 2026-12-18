@@ -47,8 +47,7 @@
  */
 
 import { resolveVocabulary } from './labels.js';
-import { enqueue, resolveItem } from './queue.js';
-import { route } from './router.js';
+import { resolveItem } from './queue.js';
 
 /** status/* label value applied when an item enters awaiting_info, matching
  * the vocabulary src/stale.js already reads/writes for the same state. */
@@ -286,37 +285,28 @@ export function foldCommentsIntoEvent(event, comments) {
 }
 
 /**
- * Re-assess one awaiting_info item that received a qualifying reply:
- * re-run enrich()/assess() with the reply folded into context, resolve the
- * stale queue entry as a terminal 'superseded' status, and enqueue the fresh
- * verdict through the exact same route()/enqueue() path any other event
- * uses — no special extra-caution gate (explicit non-goal, task design).
+ * Re-assess one awaiting_info item that received a qualifying reply: resolve
+ * the stale queue entry as a terminal 'superseded' status, then re-enter the
+ * stored event through processEvent with the whole current thread. That is the
+ * path the terminal reply-check and retriage use, so folding, assessment,
+ * routing (no special extra-caution gate), execution, labels and the queued or
+ * 'dispatched' record (carrying consumed_comment and reassessed_from) are
+ * shared rather than re-implemented here.
  *
- * The reply is folded in by appending it to the event body before enrich —
- * enrich()/assess() have no separate "conversation" input, and appending
- * keeps this re-assessment indistinguishable, from the assessor's point of
- * view, from an issue whose body always included the requested information.
+ * processEvent is injected because src/pipeline.js imports this module.
  *
  * @param {object} config
  * @param {object} adapter - source adapter
  * @param {object} item    - queue item with queue_reason === 'awaiting_info'
  * @param {object} reply   - qualifying comment from findQualifyingReply
  * @param {object} deps
- * @param {(config: object, event: object, adapter: object) => Promise<object>} deps.enrich
- * @param {(config: object, enrichedEvent: object) => Promise<object>} deps.assess
+ * @param {Function} deps.processEvent - src/pipeline.js processEvent
  * @param {object[]|null} [comments] - the thread the reply was found in; all of it is folded.
  *   Null folds only `reply`.
- * @returns {Promise<{ resolved_id: string, new_item: object|null, should_dispatch: boolean }>}
+ * @returns {Promise<{ resolved_id: string, result: object|null }>} result is the
+ *   PipelineResult of the re-entry, or null when the item was already resolved.
  */
-export async function reassessAwaitingInfoItem(config, adapter, item, reply, { enrich, assess }, comments = null) {
-  // The whole current thread is folded: the queued body is the unfolded original, so an
-  // earlier round's reply is only in the assessor's input if it is folded again here.
-  // The consumed_comment marker decides whether to reassess, never what the assessor sees.
-  const eventWithReply = foldCommentsIntoEvent(item.event, comments?.length > 0 ? comments : [reply]);
-
-  const enrichedEvent = await enrich(config, eventWithReply, adapter);
-  const freshAssessment = await assess(config, enrichedEvent);
-
+export async function reassessAwaitingInfoItem(config, adapter, item, reply, { processEvent }, comments = null) {
   // Resolve the stale entry first — 'superseded' is a terminal, non-pending
   // status (acceptance: "old entry is resolved to a terminal, non-pending
   // status, not left dangling as 'pending'"). If this item was already
@@ -324,32 +314,25 @@ export async function reassessAwaitingInfoItem(config, adapter, item, reply, { e
   // the same cycle, or a human resolved it manually), resolveItem throws
   // QueueError('already_resolved') — that is the double-processing guard:
   // whichever path resolves the item first wins, and this one backs off
-  // without enqueueing a duplicate fresh verdict.
+  // without executing or recording a duplicate.
   try {
     await resolveItem(config, item.id, { action: 'superseded' });
   } catch (err) {
     if (err?.code === 'already_resolved') {
-      return { resolved_id: item.id, new_item: null, should_dispatch: false };
+      return { resolved_id: item.id, result: null };
     }
     throw err;
   }
 
-  const { should_dispatch, queue_reason: defaultReason } = route(config, freshAssessment);
-  const queueReason = should_dispatch ? null : resolveQueueReason(freshAssessment, defaultReason);
+  // The whole current thread is folded: the queued body is the unfolded original, so an
+  // earlier round's reply is only in the assessor's input if it is folded again here.
+  // The consumed_comment marker decides whether to reassess, never what the assessor sees.
+  const result = await processEvent(config, item.event, adapter, {
+    comments: comments?.length > 0 ? comments : [reply],
+    reassessedFrom: item.id,
+  });
 
-  let newItem = null;
-  if (!should_dispatch) {
-    // The queued record keeps the unfolded body so a later re-assessment folds
-    // the live thread once, not on top of an earlier fold.
-    newItem = await enqueue(config, {
-      event: { ...enrichedEvent, body: item.event.body },
-      assessment: freshAssessment,
-      queue_reason: queueReason,
-      consumed_comment: consumedCommentMarker([reply]),
-    });
-  }
-
-  return { resolved_id: item.id, new_item: newItem, should_dispatch };
+  return { resolved_id: item.id, result };
 }
 
 /**
@@ -369,15 +352,14 @@ export async function reassessAwaitingInfoItem(config, adapter, item, reply, { e
  * @param {object} adapter - source adapter (must implement list_comments)
  * @param {object[]} awaitingInfoItems - pending items with queue_reason === 'awaiting_info'
  * @param {object} deps
- * @param {Function} deps.enrich
- * @param {Function} deps.assess
+ * @param {Function} deps.processEvent
  * @returns {Promise<{ reassessed: object[], errors: object[] }>}
  *   reassessed: results of reassessAwaitingInfoItem for every item with a
  *     qualifying reply; errors: { item_id, error } for any item whose
  *     reply-check or re-assessment threw (never propagates — one bad item
  *     must not halt the poll cycle).
  */
-export async function processAwaitingInfoItems(config, adapter, awaitingInfoItems, { enrich, assess }) {
+export async function processAwaitingInfoItems(config, adapter, awaitingInfoItems, { processEvent }) {
   const reassessed = [];
   const errors = [];
 
@@ -388,7 +370,7 @@ export async function processAwaitingInfoItems(config, adapter, awaitingInfoItem
       if (reply === null) {
         continue; // no reply yet — leave untouched for stale.js's idle timeline
       }
-      const result = await reassessAwaitingInfoItem(config, adapter, item, reply, { enrich, assess }, comments);
+      const result = await reassessAwaitingInfoItem(config, adapter, item, reply, { processEvent }, comments);
       reassessed.push(result);
     } catch (err) {
       console.warn(`[awaiting_info] re-assessment failed for item ${item.id}: ${err.message}`);

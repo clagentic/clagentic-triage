@@ -720,16 +720,35 @@ export async function runPipeline(config, events, adapter) {
     // readAll never throws, but guard defensively — dedup is best-effort.
   }
 
+  const record = (result) => {
+    if (result.status === 'dispatched') {
+      dispatched.push(result);
+    } else if (result.status === 'queued') {
+      queued.push(result);
+    } else {
+      // status === 'error'
+      errors.push(result);
+    }
+  };
+
   // Reply-triggered re-assessment (lr-910ca2): re-assessed items resolve
-  // their stale entry and enqueue a fresh one via router.js's normal rules
-  // (src/awaiting_info.js). The fresh entry's event id must not be
+  // their stale entry and re-enter processEvent, which executes or enqueues
+  // by router.js's normal rules (src/awaiting_info.js). The event id must not be
   // immediately re-processed by this same cycle's event loop below, so it
   // joins skipEventIds exactly like any other freshly-pending item would.
   // Items with no qualifying reply are left untouched — falling through to
   // src/stale.js's existing idle-close sweep, unchanged.
   if (typeof adapter.list_comments === 'function' && awaitingInfoItems.length > 0) {
-    const { reassessed } = await processAwaitingInfoItems(config, adapter, awaitingInfoItems, { enrich, assess });
+    const { reassessed } = await processAwaitingInfoItems(config, adapter, awaitingInfoItems, { processEvent });
     for (const result of reassessed) {
+      if (result.result?.status === 'error') {
+        // The stale entry is already superseded, so the event is re-assessed fresh on its
+        // next updated poll; a failed re-entry is a warning here, as a failed re-assessment
+        // always was, not a poll-level error.
+        console.warn(`[pipeline] awaiting_info re-assessment failed for item ${result.resolved_id}: ${result.result.error}`);
+      } else if (result.result) {
+        record(result.result);
+      }
       // Skip this event for the rest of THIS cycle's loop regardless of
       // whether the fresh verdict dispatched immediately or re-queued — the
       // reply that triggered re-assessment is the same GitHub activity that
@@ -751,17 +770,6 @@ export async function runPipeline(config, events, adapter) {
       }
     }
   }
-
-  const record = (result) => {
-    if (result.status === 'dispatched') {
-      dispatched.push(result);
-    } else if (result.status === 'queued') {
-      queued.push(result);
-    } else {
-      // status === 'error'
-      errors.push(result);
-    }
-  };
 
   // Terminal reply-check (lr-fd56bc): only events this poll shows as updated
   // after their resolved needs_changes item was resolved are looked at, so idle

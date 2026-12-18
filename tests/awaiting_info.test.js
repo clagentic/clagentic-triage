@@ -246,158 +246,163 @@ import { randomBytes } from 'node:crypto';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { enqueue, readAll } from '../src/queue.js';
+import { processEvent } from '../src/pipeline.js';
+import { startLlmStub } from './fixtures/llm-stub.js';
 
 function tmpQueuePath() {
   return join(tmpdir(), `triage-awaiting-info-test-${randomBytes(6).toString('hex')}`, 'pending.jsonl');
 }
 
+// The real processEvent runs against a local model stub, so routing, execution and the
+// queue records under test are the shipped ones, not a copy.
+const DISPATCH_VERDICT = {
+  verdict: 'accept',
+  confidence: 0.95,
+  reasoning: 'Needs the maintainers.',
+  suggested_action: { classes: ['dispatch'], body: null, dispatch_target: 'lore', labels: [] },
+};
+const CLOSE_VERDICT = {
+  ...DISPATCH_VERDICT,
+  suggested_action: { classes: ['close'], body: null, dispatch_target: null, labels: [] },
+};
+
+async function withReassessEnv(verdict, overrides, run) {
+  const stub = await startLlmStub(verdict);
+  try {
+    const config = makeConfig({
+      pending_queue: tmpQueuePath(),
+      runner: 'openai-compatible',
+      runner_url: stub.url,
+      model: 'm',
+      github_token: () => null,
+      ...overrides,
+    });
+    const closed = [];
+    const reply = makeComment({ created_at: '2026-07-14T00:00:00Z', body: 'v1.2.3' });
+    const adapter = {
+      list_comments: async () => [reply],
+      close_item: async (_c, event) => { closed.push(event.id); },
+      label_item: async () => {},
+      unlabel_item: async () => {},
+      get_item_labels: async () => [],
+    };
+    await run({ config, stub, adapter, reply, closed, deps: { processEvent } });
+  } finally {
+    await stub.close();
+  }
+}
+
 describe('reassessAwaitingInfoItem', () => {
   it('resolves the stale entry as superseded and enqueues a fresh verdict via normal router rules', async () => {
-    const config = makeConfig({ pending_queue: tmpQueuePath(), auto_approve: [] });
-    const enqueued = await enqueue(config, {
-      event: makeEvent(),
-      assessment: makeAssessment(),
-      queue_reason: 'awaiting_info',
+    await withReassessEnv(DISPATCH_VERDICT, { auto_approve: [] }, async ({ config, adapter, reply, deps }) => {
+      const enqueued = await enqueue(config, {
+        event: makeEvent(),
+        assessment: makeAssessment(),
+        queue_reason: 'awaiting_info',
+      });
+
+      const { result } = await reassessAwaitingInfoItem(config, adapter, enqueued, reply, deps);
+
+      // 'dispatch' is not in auto_approve, so route()'s default HITL rule
+      // queues it as 'awaiting_approval' — normal router.js rules, no special
+      // extra-caution gate (explicit design decision for this task).
+      assert.equal(result.status, 'queued');
+      assert.equal(result.queue_reason, 'awaiting_approval');
+
+      const all = await readAll(config);
+      const old = all.find((i) => i.id === enqueued.id);
+      assert.equal(old.status, 'superseded');
+      assert.notEqual(old.resolved_at, null);
+
+      const fresh = all.find((i) => i.id !== enqueued.id);
+      assert.ok(fresh, 'fresh item should be present in the queue file');
+      assert.equal(fresh.status, 'pending');
+      assert.equal(fresh.queue_reason, 'awaiting_approval');
+      assert.equal(fresh.reassessed_from, enqueued.id);
+      assert.equal(fresh.assessment.suggested_action.classes[0], 'dispatch');
     });
-
-    const reply = makeComment({ created_at: '2026-07-14T00:00:00Z', body: 'v1.2.3' });
-    const adapter = { list_comments: async () => [reply] };
-
-    const freshAssessment = makeAssessment({
-      suggested_action: { classes: ['dispatch'], body: null, dispatch_target: 'lore', labels: [] },
-    });
-    const deps = {
-      enrich: async (_c, event) => ({ ...event, context: {} }),
-      assess: async () => freshAssessment,
-    };
-
-    const result = await reassessAwaitingInfoItem(config, adapter, enqueued, reply, deps);
-
-    // 'dispatch' is not in auto_approve, so route()'s default HITL rule
-    // queues it as 'awaiting_approval' — normal router.js rules, no special
-    // extra-caution gate (explicit design decision for this task).
-    assert.equal(result.should_dispatch, false);
-    assert.ok(result.new_item, 'a fresh queue item should have been enqueued');
-    assert.equal(result.new_item.queue_reason, 'awaiting_approval');
-    assert.equal(result.new_item.status, 'pending');
-
-    const all = await readAll(config);
-    const old = all.find((i) => i.id === enqueued.id);
-    assert.equal(old.status, 'superseded');
-    assert.notEqual(old.resolved_at, null);
-
-    const fresh = all.find((i) => i.id === result.new_item.id);
-    assert.ok(fresh, 'fresh item should be present in the queue file');
-    assert.equal(fresh.assessment.suggested_action.classes[0], 'dispatch');
   });
 
   it('folds the reply into the event body passed to enrich/assess', async () => {
-    const config = makeConfig({ pending_queue: tmpQueuePath() });
-    const enqueued = await enqueue(config, {
-      event: makeEvent({ body: 'Original report.' }),
-      assessment: makeAssessment(),
-      queue_reason: 'awaiting_info',
+    await withReassessEnv(CLOSE_VERDICT, {}, async ({ config, stub, adapter, reply, deps }) => {
+      const enqueued = await enqueue(config, {
+        event: makeEvent({ body: 'Original report.' }),
+        assessment: makeAssessment(),
+        queue_reason: 'awaiting_info',
+      });
+
+      await reassessAwaitingInfoItem(config, adapter, enqueued, reply, deps);
+
+      assert.match(stub.prompts[0], /Original report\./);
+      assert.match(stub.prompts[0], /bradorchard/);
+      assert.match(stub.prompts[0], /v1\.2\.3/);
     });
-
-    const reply = makeComment({ login: 'bradorchard', created_at: '2026-07-14T00:00:00Z', body: 'v1.2.3' });
-    const adapter = { list_comments: async () => [reply] };
-
-    let seenBody = null;
-    const deps = {
-      enrich: async (_c, event) => {
-        seenBody = event.body;
-        return { ...event, context: {} };
-      },
-      assess: async () => makeAssessment({ suggested_action: { classes: ['close'], body: null, dispatch_target: null, labels: [] } }),
-    };
-
-    await reassessAwaitingInfoItem(config, adapter, enqueued, reply, deps);
-
-    assert.match(seenBody, /Original report\./);
-    assert.match(seenBody, /bradorchard/);
-    assert.match(seenBody, /v1\.2\.3/);
   });
 
-  it('dispatches immediately (no new queue item) when the fresh verdict clears auto_approve', async () => {
-    const config = makeConfig({ pending_queue: tmpQueuePath(), auto_approve: ['close'] });
-    const enqueued = await enqueue(config, {
-      event: makeEvent(),
-      assessment: makeAssessment(),
-      queue_reason: 'awaiting_info',
+  it('dispatches immediately and executes the action when the fresh verdict clears auto_approve', async () => {
+    await withReassessEnv(CLOSE_VERDICT, { auto_approve: ['close'] }, async ({ config, adapter, reply, closed, deps }) => {
+      const enqueued = await enqueue(config, {
+        event: makeEvent(),
+        assessment: makeAssessment(),
+        queue_reason: 'awaiting_info',
+      });
+
+      const { result } = await reassessAwaitingInfoItem(config, adapter, enqueued, reply, deps);
+
+      assert.equal(result.status, 'dispatched');
+      assert.deepEqual(closed, [makeEvent().id], 'the verdict action must have executed once');
+
+      // The superseded entry plus the resolved record that marks the reply as consumed.
+      const all = await readAll(config);
+      assert.equal(all.length, 2);
+      assert.equal(all[0].status, 'superseded');
+      assert.equal(all[1].status, 'dispatched');
+      assert.equal(all[1].reassessed_from, enqueued.id);
     });
-
-    const reply = makeComment({ created_at: '2026-07-14T00:00:00Z' });
-    const adapter = { list_comments: async () => [reply] };
-    const deps = {
-      enrich: async (_c, event) => ({ ...event, context: {} }),
-      assess: async () => makeAssessment({
-        confidence: 0.95,
-        suggested_action: { classes: ['close'], body: null, dispatch_target: null, labels: [] },
-      }),
-    };
-
-    const result = await reassessAwaitingInfoItem(config, adapter, enqueued, reply, deps);
-
-    assert.equal(result.should_dispatch, true);
-    assert.equal(result.new_item, null);
-
-    const all = await readAll(config);
-    assert.equal(all.length, 1); // only the resolved 'superseded' entry — nothing new enqueued
-    assert.equal(all[0].status, 'superseded');
   });
 
-  it('backs off without enqueueing a duplicate when the item was already resolved (double-processing guard)', async () => {
-    const config = makeConfig({ pending_queue: tmpQueuePath() });
-    const enqueued = await enqueue(config, {
-      event: makeEvent(),
-      assessment: makeAssessment(),
-      queue_reason: 'awaiting_info',
+  it('backs off without executing or recording when the item was already resolved (double-processing guard)', async () => {
+    await withReassessEnv(CLOSE_VERDICT, { auto_approve: ['close'] }, async ({ config, stub, adapter, reply, closed, deps }) => {
+      const enqueued = await enqueue(config, {
+        event: makeEvent(),
+        assessment: makeAssessment(),
+        queue_reason: 'awaiting_info',
+      });
+
+      // Simulate a concurrent resolution (e.g. stale.js's idle-close sweep, or
+      // a human override) that already resolved the item before this
+      // re-assessment call's resolveItem runs.
+      const { resolveItem } = await import('../src/queue.js');
+      await resolveItem(config, enqueued.id, { action: 'overridden', resolved_action_class: 'close' });
+
+      const { result } = await reassessAwaitingInfoItem(config, adapter, enqueued, reply, deps);
+
+      assert.equal(result, null);
+      assert.deepEqual(closed, []);
+      assert.equal(stub.prompts.length, 0, 'nothing is assessed once another path resolved the item');
+
+      const all = await readAll(config);
+      // Still exactly one entry — the already-overridden one. No duplicate.
+      assert.equal(all.length, 1);
+      assert.equal(all[0].status, 'overridden');
     });
-
-    // Simulate a concurrent resolution (e.g. stale.js's idle-close sweep, or
-    // a human override) that already resolved the item before this
-    // re-assessment call's resolveItem runs.
-    const { resolveItem } = await import('../src/queue.js');
-    await resolveItem(config, enqueued.id, { action: 'overridden', resolved_action_class: 'close' });
-
-    const reply = makeComment({ created_at: '2026-07-14T00:00:00Z' });
-    const adapter = { list_comments: async () => [reply] };
-    const deps = {
-      enrich: async (_c, event) => ({ ...event, context: {} }),
-      assess: async () => makeAssessment(),
-    };
-
-    const result = await reassessAwaitingInfoItem(config, adapter, enqueued, reply, deps);
-
-    assert.equal(result.new_item, null);
-    assert.equal(result.should_dispatch, false);
-
-    const all = await readAll(config);
-    // Still exactly one entry — the already-overridden one. No duplicate.
-    assert.equal(all.length, 1);
-    assert.equal(all[0].status, 'overridden');
   });
 
   it('propagates non-already_resolved QueueErrors', async () => {
-    const config = makeConfig({ pending_queue: tmpQueuePath() });
-    const enqueued = await enqueue(config, {
-      event: makeEvent(),
-      assessment: makeAssessment(),
-      queue_reason: 'awaiting_info',
-    });
-    // Corrupt the id so resolveItem throws 'not_found' instead of 'already_resolved'.
-    const badItem = { ...enqueued, id: 'does-not-exist' };
-    const reply = makeComment({ created_at: '2026-07-14T00:00:00Z' });
-    const adapter = { list_comments: async () => [reply] };
-    const deps = {
-      enrich: async (_c, event) => ({ ...event, context: {} }),
-      assess: async () => makeAssessment(),
-    };
+    await withReassessEnv(CLOSE_VERDICT, {}, async ({ config, adapter, reply, deps }) => {
+      const enqueued = await enqueue(config, {
+        event: makeEvent(),
+        assessment: makeAssessment(),
+        queue_reason: 'awaiting_info',
+      });
+      // Corrupt the id so resolveItem throws 'not_found' instead of 'already_resolved'.
+      const badItem = { ...enqueued, id: 'does-not-exist' };
 
-    await assert.rejects(
-      () => reassessAwaitingInfoItem(config, adapter, badItem, reply, deps),
-      (err) => err instanceof QueueError && err.code === 'not_found',
-    );
+      await assert.rejects(
+        () => reassessAwaitingInfoItem(config, adapter, badItem, reply, deps),
+        (err) => err instanceof QueueError && err.code === 'not_found',
+      );
+    });
   });
 });
 
@@ -432,23 +437,22 @@ describe('processAwaitingInfoItems', () => {
       },
     };
 
-    const deps = {
-      enrich: async (_c, event) => ({ ...event, context: {} }),
-      assess: async () => makeAssessment({
-        suggested_action: { classes: ['dispatch'], body: null, dispatch_target: null, labels: [] },
-      }),
-    };
+    const stub = await startLlmStub(DISPATCH_VERDICT);
+    try {
+      const stubbed = { ...config, runner: 'openai-compatible', runner_url: stub.url, model: 'm', github_token: () => null };
+      const { reassessed, errors } = await processAwaitingInfoItems(
+        stubbed,
+        adapter,
+        [itemWithReply, itemNoReply],
+        { processEvent },
+      );
 
-    const { reassessed, errors } = await processAwaitingInfoItems(
-      config,
-      adapter,
-      [itemWithReply, itemNoReply],
-      deps,
-    );
-
-    assert.equal(errors.length, 0);
-    assert.equal(reassessed.length, 1);
-    assert.equal(reassessed[0].resolved_id, itemWithReply.id);
+      assert.equal(errors.length, 0);
+      assert.equal(reassessed.length, 1);
+      assert.equal(reassessed[0].resolved_id, itemWithReply.id);
+    } finally {
+      await stub.close();
+    }
   });
 
   it('captures a per-item error without halting the batch', async () => {
@@ -462,10 +466,7 @@ describe('processAwaitingInfoItems', () => {
     const adapter = {
       list_comments: async () => { throw new Error('GitHub API exploded'); },
     };
-    const deps = {
-      enrich: async (_c, event) => ({ ...event, context: {} }),
-      assess: async () => makeAssessment(),
-    };
+    const deps = { processEvent: async () => { throw new Error('should not be called'); } };
 
     const { reassessed, errors } = await processAwaitingInfoItems(config, adapter, [item], deps);
 
@@ -478,7 +479,7 @@ describe('processAwaitingInfoItems', () => {
   it('is a no-op for an empty items list', async () => {
     const config = makeConfig();
     const adapter = { list_comments: async () => { throw new Error('should not be called'); } };
-    const deps = { enrich: async () => ({}), assess: async () => makeAssessment() };
+    const deps = { processEvent: async () => { throw new Error('should not be called'); } };
 
     const { reassessed, errors } = await processAwaitingInfoItems(config, adapter, [], deps);
 
