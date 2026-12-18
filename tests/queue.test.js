@@ -370,14 +370,22 @@ describe('queue write lock', () => {
 
     let writing = true;
     const writer = (async () => {
-      for (let round = 0; round < 15; round++) {
-        await markItem(config, ids[round], { acknowledged_at: new Date().toISOString() });
+      try {
+        for (let round = 0; round < 15; round++) {
+          await markItem(config, ids[round], { acknowledged_at: new Date().toISOString() });
+        }
+      } finally {
+        writing = false;
       }
-      writing = false;
     })();
     const counts = [];
-    while (writing) {
+    const deadline = Date.now() + 5000;
+    while (writing && Date.now() < deadline) {
       counts.push((await readAll(config)).length);
+    }
+    if (writing) {
+      writer.catch(() => {});
+      assert.fail('AC5 writer did not finish within 5000ms while readers were polling');
     }
     await writer;
 
