@@ -4,7 +4,7 @@
  * lr-757a69: 'approve'/'request_changes' are PR-only action classes but the
  * assessor prompt's constraint (lr-4717) was the only place this rule lived.
  * Operators and agents repeatedly assumed 'approve' also applies to issues
- * (the correct class there is 'dispatch' or 'respond'), and a model that
+ * (the correct class there is 'dispatch', paired with 'respond' on first acceptance), and a model that
  * violated the prompt constraint surfaced only as a raw AdapterError deep in
  * the GitHub adapter (src/adapters/github.js's approve_pr/request_changes
  * guards). This module is the one place the matrix is defined so the CLI
