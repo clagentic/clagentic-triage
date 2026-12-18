@@ -319,6 +319,36 @@ describe('queue write lock', () => {
     });
   }
 
+  test('a lock won after a long wait is not broken while its owner is alive and within the stale window', async (t) => {
+    const queuePath = tmpQueuePath();
+    const lockPath = `${queuePath}.lock`;
+    const config = { ...makeConfig(queuePath), queue_lock_timeout_ms: 5000, queue_lock_stale_ms: 10000 };
+    const target = await enqueue(config, { event: makeEvent('t'), assessment: makeAssessment(), queue_reason: 'dispatch' });
+    // A large queue makes the locked read-modify-write last long enough to observe.
+    const filler = JSON.stringify({ ...target, id: 'filler', event: { ...target.event, title: 'x'.repeat(400) } });
+    await writeFile(queuePath, `${filler}\n`.repeat(20000) + JSON.stringify(target) + '\n', { flag: 'a' });
+    t.mock.method(console, 'warn', () => {});
+
+    // An external holder is released after 300ms, so the waiter spends 300ms waiting before it wins.
+    await writeFile(lockPath, JSON.stringify({ pid: process.pid, acquired_at: new Date().toISOString() }), 'utf8');
+    setTimeout(() => rm(lockPath, { force: true }), 300);
+    const marking = markItem(config, target.id, { acknowledged_at: new Date().toISOString() });
+
+    let ownedAgeMs = null;
+    const giveUpAt = Date.now() + 5000;
+    while (ownedAgeMs === null && Date.now() < giveUpAt) {
+      const raw = await readFile(lockPath, 'utf8').catch(() => '');
+      let info = null;
+      try { info = JSON.parse(raw); } catch { /* lock absent or mid-write */ }
+      if (info?.token) ownedAgeMs = Date.now() - Date.parse(info.acquired_at);
+      else await new Promise((resolve) => setTimeout(resolve, 1));
+    }
+    await marking;
+
+    assert.notEqual(ownedAgeMs, null, 'the waiter acquired the lock');
+    assert.ok(ownedAgeMs < 150, `the acquired lock was stamped at acquisition, not before the wait (age ${ownedAgeMs}ms)`);
+  });
+
   test('AC4: a throw inside the lock releases it and propagates the original error', async () => {
     const config = makeConfig(tmpQueuePath());
     const item = await enqueue(config, { event: makeEvent(), assessment: makeAssessment(), queue_reason: 'escalate' });

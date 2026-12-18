@@ -276,7 +276,6 @@ async function withQueueLock(filePath, fn, config = {}) {
   const staleMs = config.queue_lock_stale_ms ?? DEFAULT_LOCK_STALE_MS;
   const lockPath = `${filePath}.lock`;
   const token = randomBytes(8).toString('hex');
-  const payload = JSON.stringify({ pid: process.pid, token, acquired_at: new Date().toISOString() });
 
   await mkdir(dirname(filePath), { recursive: true });
 
@@ -297,6 +296,9 @@ async function withQueueLock(filePath, fn, config = {}) {
       continue;
     }
     try {
+      // Stamped here, once the exclusive create has succeeded: a stamp taken
+      // before the wait loop would make a lock won after a long wait look aged.
+      const payload = JSON.stringify({ pid: process.pid, token, acquired_at: new Date().toISOString() });
       await handle.writeFile(payload, 'utf8');
     } catch (err) {
       await handle.close().catch(() => {});

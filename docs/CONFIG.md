@@ -170,7 +170,7 @@ take no lock. Full rewrites go through a temp file and an atomic rename.
 | `queue_lock_timeout_ms` | `CLAGENTIC_TRIAGE_QUEUE_LOCK_TIMEOUT_MS` | `10000` | How long a writer waits for the lock before failing with a `lock_timeout` error that names the lock file. |
 | `queue_lock_stale_ms` | `CLAGENTIC_TRIAGE_QUEUE_LOCK_STALE_MS` | `60000` | A lock older than this, or whose owner process no longer exists, is broken with a warning. Keep it well above `queue_lock_timeout_ms` plus the longest expected write. |
 
-Both must be positive integers.
+Both must be positive integers, and `queue_lock_stale_ms` must be greater than `queue_lock_timeout_ms`; config load fails otherwise.
 
 ### `acknowledgment_body`
 

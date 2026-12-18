@@ -565,6 +565,14 @@ function validate(cfg) {
     }
   }
 
+  // A waiter must outlast the timeout before it may judge a live owner's lock
+  // stale, otherwise it could break a lock whose owner is still working.
+  if (cfg.queue_lock_stale_ms <= cfg.queue_lock_timeout_ms) {
+    throw new ConfigError(
+      `queue_lock_stale_ms (${cfg.queue_lock_stale_ms}) must be greater than queue_lock_timeout_ms (${cfg.queue_lock_timeout_ms}).`,
+    );
+  }
+
   for (const action of cfg.auto_approve) {
     if (!VALID_AUTO_APPROVE_CLASSES.includes(action)) {
       throw new ConfigError(

@@ -165,6 +165,23 @@ test('6. confidence_threshold out of range throws ConfigError', async () => {
   );
 });
 
+for (const [label, env] of [
+  ['stale equal to timeout', { CLAGENTIC_TRIAGE_QUEUE_LOCK_TIMEOUT_MS: '5000', CLAGENTIC_TRIAGE_QUEUE_LOCK_STALE_MS: '5000' }],
+  ['stale below timeout', { CLAGENTIC_TRIAGE_QUEUE_LOCK_TIMEOUT_MS: '5000', CLAGENTIC_TRIAGE_QUEUE_LOCK_STALE_MS: '1000' }],
+  ['timeout raised past the default stale', { CLAGENTIC_TRIAGE_QUEUE_LOCK_TIMEOUT_MS: '70000' }],
+]) {
+  test(`6c. queue lock: ${label} throws ConfigError naming both keys`, async () => {
+    await assert.rejects(
+      () => load({ env }),
+      (err) => {
+        assert.ok(err instanceof ConfigError);
+        assert.ok(err.message.includes('queue_lock_stale_ms') && err.message.includes('queue_lock_timeout_ms'), err.message);
+        return true;
+      },
+    );
+  });
+}
+
 test('6b. confidence_threshold below 0 throws ConfigError', async () => {
   await assert.rejects(
     () =>
