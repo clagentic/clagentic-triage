@@ -186,11 +186,13 @@ async function writeLines(filePath, items) {
  *   (e.g. 'dispatched': a verdict that executed immediately and is recorded only so its
  *   consumed_comment and link are the newest entry for the event). Null (default) appends 'pending'.
  * @param {string|null} [opts.resolved_action] - Action classes executed, for a resolved record.
+ * @param {string|null} [opts.labels_applied_at] - ISO time the assessed labels were applied at
+ *   enqueue. Omitted from the record when null.
  * @returns {Promise<object>} The new queue item with id and queued_at filled in.
  */
 export async function enqueue(config, {
   event, assessment, queue_reason, dispatch_results = null, reassessed_from = null, consumed_comment = null,
-  resolved_status = null, resolved_action = null,
+  resolved_status = null, resolved_action = null, labels_applied_at = null,
 }) {
   const filePath = queuePath(config);
   const now = new Date().toISOString();
@@ -207,6 +209,7 @@ export async function enqueue(config, {
     dispatch_results,
     ...(reassessed_from ? { reassessed_from } : {}),
     ...(consumed_comment ? { consumed_comment } : {}),
+    ...(labels_applied_at ? { labels_applied_at } : {}),
   };
 
   await mkdir(dirname(filePath), { recursive: true });
@@ -280,6 +283,42 @@ export async function resolveItem(config, id, { action, resolved_action_class = 
     dispatch_results,
   };
 
+  items[index] = updated;
+  await writeLines(filePath, items);
+
+  return updated;
+}
+
+/** Bookkeeping fields markItem may set; nothing else on a record is writable through it. */
+export const MARKER_FIELDS = ['labels_applied_at', 'acknowledged_at'];
+
+/**
+ * Record a bookkeeping marker on an existing item, in any status. Uses the same
+ * full-rewrite path as resolveItem but never changes status, resolved_at,
+ * resolved_action, assessment, event or dispatch_results.
+ *
+ * @param {object} config
+ * @param {string} id
+ * @param {object} fields - subset of MARKER_FIELDS, each an ISO timestamp string
+ * @returns {Promise<object>} The updated item.
+ * @throws {QueueError} 'invalid_field' for a field outside MARKER_FIELDS, 'not_found' for an unknown id.
+ */
+export async function markItem(config, id, fields) {
+  for (const key of Object.keys(fields)) {
+    if (!MARKER_FIELDS.includes(key)) {
+      throw new QueueError(`markItem cannot set field: ${key}`, 'invalid_field');
+    }
+  }
+
+  const filePath = queuePath(config);
+  const items = await readLines(filePath);
+
+  const index = items.findIndex((item) => item.id === id);
+  if (index === -1) {
+    throw new QueueError(`Queue item not found: ${id}`, 'not_found');
+  }
+
+  const updated = { ...items[index], ...fields };
   items[index] = updated;
   await writeLines(filePath, items);
 

@@ -1229,3 +1229,168 @@ describe('runPipeline — comment folding and terminal reply-check', () => {
     });
   }
 });
+
+// ---------------------------------------------------------------------------
+// runPipeline — post-acceptance backfill (labels and acknowledgment)
+//
+// Real runPipeline and queue file, stub adapter. The runner is unreachable, so
+// an event the poll re-assesses ends as an error and appends nothing: the rows
+// assert only what the backfill did. Each item is { n, status, ... } below.
+// ---------------------------------------------------------------------------
+
+const ACK = 'Thanks, tracked.';
+const ISSUE_BOT = { user: { login: 'clagentic-triage[bot]', type: 'Bot' }, body: 'earlier' };
+
+const BACKFILL_ROWS = [
+  {
+    name: 'approved accept item gets its missing axis labels once and the marker is set (AC1)',
+    items: [{ n: 1, status: 'approved', labels: ['kind/bug', 'priority/p1'], classes: ['respond'] }],
+    polls: 2, labelCalls: [[1, ['kind/bug', 'priority/p1']]], marked: { 1: { labels: true } },
+  },
+  {
+    name: 'an item whose issue already carries every assessed label is marked without a label call (AC2)',
+    items: [{ n: 1, status: 'approved', labels: ['kind/bug', 'priority/p1'], classes: ['respond'], live: ['kind/bug', 'priority/p1'] }],
+    labelCalls: [], marked: { 1: { labels: true } },
+  },
+  {
+    name: 'a status/* label is never applied or removed (AC3)',
+    items: [{ n: 1, status: 'approved', labels: ['status/accepted', 'kind/bug'], classes: ['respond'], live: ['status/in-progress'] }],
+    labelCalls: [[1, ['kind/bug']]], unlabelCalls: [], marked: { 1: { labels: true } },
+  },
+  {
+    name: 'only labels missing from the live item are applied',
+    items: [{ n: 1, status: 'approved', labels: ['kind/bug', 'priority/p1'], classes: ['respond'], live: ['kind/bug'] }],
+    labelCalls: [[1, ['priority/p1']]], marked: { 1: { labels: true } },
+  },
+  {
+    name: 'overridden dispatch without respond and no bot comment is acknowledged once (AC4)',
+    items: [{ n: 2, status: 'overridden', labels: [], classes: ['dispatch'], resolvedAction: 'dispatch' }],
+    polls: 2, posts: [2], marked: { 2: { ack: true } },
+  },
+  {
+    name: 'an approved item whose classes were dispatch without respond is acknowledged (AC4)',
+    items: [{ n: 2, status: 'approved', labels: [], classes: ['dispatch'] }],
+    posts: [2], marked: { 2: { ack: true } },
+  },
+  {
+    name: 'a bot comment already in the thread posts nothing and marks acknowledged (AC5)',
+    items: [{ n: 2, status: 'overridden', labels: [], classes: ['dispatch'], resolvedAction: 'dispatch', comments: [ISSUE_BOT] }],
+    posts: [], marked: { 2: { ack: true } },
+  },
+  {
+    name: 'empty acknowledgment_body disables the acknowledgment and leaves no marker (AC5)',
+    items: [{ n: 2, status: 'overridden', labels: [], classes: ['dispatch'], resolvedAction: 'dispatch' }],
+    config: { acknowledgment_body: '' }, posts: [], marked: { 2: { ack: false } },
+  },
+  {
+    name: 'an item that already responded is not acknowledged',
+    items: [{ n: 2, status: 'approved', labels: [], classes: ['respond', 'dispatch'] }],
+    posts: [], marked: { 2: { ack: false } },
+  },
+  {
+    name: 'an accept item superseded by a newer entry for the same event is not touched (AC6)',
+    items: [{ n: 1, status: 'approved', labels: ['kind/bug'], classes: ['dispatch'], newerPending: true }],
+    labelCalls: [], posts: [], marked: { 1: { labels: false, ack: false } },
+  },
+  {
+    name: 'a needs_changes item is not touched (AC6)',
+    items: [{ n: 1, status: 'approved', verdict: 'needs_changes', labels: ['kind/bug'], classes: ['dispatch'] }],
+    labelCalls: [], posts: [], marked: { 1: { labels: false, ack: false } },
+  },
+  {
+    name: 'an item whose issue is not in the poll events is not touched (AC6)',
+    items: [{ n: 1, status: 'approved', labels: ['kind/bug'], classes: ['dispatch'], inPoll: false }],
+    labelCalls: [], posts: [], marked: { 1: { labels: false, ack: false } },
+  },
+  {
+    name: 'a label failure warns, leaves the marker unset and the other item is still processed (AC8)',
+    items: [
+      { n: 1, status: 'approved', labels: ['kind/bug'], classes: ['respond'], labelError: true },
+      { n: 2, status: 'overridden', labels: [], classes: ['dispatch'], resolvedAction: 'dispatch' },
+    ],
+    labelCalls: [], posts: [2], warn: /owner\/repo#1.*boom/, marked: { 1: { labels: false }, 2: { ack: true } },
+  },
+  {
+    name: 'a post_comment failure warns and leaves acknowledged_at unset (AC8)',
+    items: [{ n: 2, status: 'overridden', labels: [], classes: ['dispatch'], resolvedAction: 'dispatch', postError: true }],
+    posts: [], warn: /owner\/repo#2.*boom/, marked: { 2: { ack: false } },
+  },
+];
+
+describe('runPipeline — post-acceptance backfill', () => {
+  for (const row of BACKFILL_ROWS) {
+    it(row.name, async () => {
+      const config = makeConfig({
+        pending_queue: _tmpQueuePath(),
+        runner: 'openai-compatible',
+        runner_url: 'http://127.0.0.1:1/v1',
+        model: 'm',
+        github_token: () => null,
+        label_auto_approve: ['kind', 'priority'],
+        acknowledgment_body: ACK,
+        ...row.config,
+      });
+      const byNumber = new Map(row.items.map((i) => [i.n, i]));
+      const events = [];
+      const seeded = new Map();
+      for (const it_ of row.items) {
+        const event = makeEvent({ id: `owner/repo#${it_.n}`, number: it_.n });
+        if (it_.inPoll !== false) events.push(event);
+        const assessment = makeAssessment({
+          verdict: it_.verdict ?? 'accept',
+          suggested_action: { classes: it_.classes, body: 'x', dispatch_target: null, labels: it_.labels },
+        });
+        let item = await _enqueue(config, { event, assessment, queue_reason: 'low_confidence' });
+        item = await _resolveItem(config, item.id, { action: it_.status, resolved_action_class: it_.resolvedAction ?? null });
+        seeded.set(it_.n, item);
+        if (it_.newerPending) await _enqueue(config, { event, assessment, queue_reason: 'awaiting_approval' });
+      }
+
+      const labelCalls = [];
+      const unlabelCalls = [];
+      const posts = [];
+      const adapter = makeAdapter({
+        get_item_labels: async (_c, e) => byNumber.get(e.number).live ?? [],
+        label_item: async (_c, e, labels) => {
+          if (byNumber.get(e.number).labelError) throw new Error('boom');
+          labelCalls.push([e.number, labels]);
+        },
+        unlabel_item: async (_c, e, label) => { unlabelCalls.push([e.number, label]); },
+        list_comments: async (_c, e) => byNumber.get(e.number).comments ?? [],
+        post_comment: async (_c, e, body) => {
+          if (byNumber.get(e.number).postError) throw new Error('boom');
+          posts.push([e.number, body]);
+        },
+      });
+
+      const warns = [];
+      const origWarn = console.warn;
+      const origLog = console.log;
+      console.warn = (s) => { warns.push(String(s)); };
+      console.log = () => {};
+      try {
+        for (let poll = 0; poll < (row.polls ?? 1); poll += 1) {
+          await runPipeline(config, events, adapter);
+        }
+      } finally {
+        console.warn = origWarn;
+        console.log = origLog;
+      }
+
+      assert.deepEqual(labelCalls, row.labelCalls ?? []);
+      assert.deepEqual(unlabelCalls, row.unlabelCalls ?? []);
+      assert.deepEqual(posts, (row.posts ?? []).map((n) => [n, ACK]));
+      if (row.warn) assert.match(warns.join('\n'), row.warn);
+
+      const after = await _readAll(config);
+      for (const [n, want] of Object.entries(row.marked ?? {})) {
+        const seed = seeded.get(Number(n));
+        const item = after.find((i) => i.id === seed.id);
+        if ('labels' in want) assert.equal(typeof item.labels_applied_at === 'string', want.labels, `labels marker #${n}`);
+        if ('ack' in want) assert.equal(typeof item.acknowledged_at === 'string', want.ack, `ack marker #${n}`);
+        const { labels_applied_at: _l, acknowledged_at: _a, ...rest } = item;
+        assert.deepEqual(rest, seed, `#${n}: status, resolution, assessment and event are unchanged`);
+      }
+    });
+  }
+});

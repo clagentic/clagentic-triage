@@ -18,6 +18,7 @@ import { route } from './router.js';
 import { enqueue, readAll } from './queue.js';
 import { dispatch } from './dispatchers/index.js';
 import { runHooks } from './hooks/index.js';
+import { runBackfill } from './backfill.js';
 import { recordTask } from './task_index.js';
 import { enforceSingleStatus, resolveVocabulary, isStatusLabel } from './labels.js';
 import {
@@ -280,22 +281,24 @@ function _filterTrustedAxisLabels(config, labels) {
  * @param {'dispatched'|'queued'|'approved'} resultStatus - only 'queued' is
  *   gated by config.auto_label; 'approved' (operator approve/override from
  *   src/cli.js) and 'dispatched' apply unconditionally
- * @returns {Promise<void>}
+ * @returns {Promise<boolean>} true when the label set was reconciled with the
+ *   item (applied, or already present); false when nothing was eligible or the
+ *   single-status check refused it. Callers record labels_applied_at on true.
  */
 export async function _applyLabels(config, event, assessment, adapter, resultStatus) {
   const suggestedLabels = assessment.suggested_action?.labels;
   if (!Array.isArray(suggestedLabels) || suggestedLabels.length === 0) {
-    return;
+    return false;
   }
 
   // For queued items, only label if auto_label is explicitly enabled.
   if (resultStatus === 'queued' && !config.auto_label) {
-    return;
+    return false;
   }
 
   const labels = _filterTrustedAxisLabels(config, suggestedLabels);
   if (labels.length === 0) {
-    return;
+    return false;
   }
 
   const currentLabels = await adapter.get_item_labels(config, event);
@@ -312,7 +315,7 @@ export async function _applyLabels(config, event, assessment, adapter, resultSta
         `[pipeline] _applyLabels: single-status invariant violated for event ` +
         `${event?.id ?? '(unknown)'}: ${err.message}`,
       );
-      return;
+      return false;
     }
     throw err;
   }
@@ -323,6 +326,7 @@ export async function _applyLabels(config, event, assessment, adapter, resultSta
   if (toApply.length > 0) {
     await adapter.label_item(config, event, toApply);
   }
+  return true;
 }
 
 /**
@@ -462,8 +466,11 @@ export async function processEvent(config, event, adapter, { comments = null, re
       // status/needs-info label additionally applies unconditionally for an
       // awaiting_info item, consistent with src/stale.js's existing use of
       // the same label for the same lifecycle state.
+      let labelsAppliedAt = null;
       try {
-        await _applyLabels(config, event, assessment, adapter, 'queued');
+        if (await _applyLabels(config, event, assessment, adapter, 'queued')) {
+          labelsAppliedAt = new Date().toISOString();
+        }
         if (queue_reason === 'awaiting_info') {
           await _applyNeedsInfoLabel(config, event, adapter);
         }
@@ -479,6 +486,7 @@ export async function processEvent(config, event, adapter, { comments = null, re
           queue_reason,
           reassessed_from: reassessedFrom,
           consumed_comment: consumedComment,
+          labels_applied_at: labelsAppliedAt,
         });
       } catch (queueErr) {
         // Queue write failure is non-fatal; log and continue so the event is
@@ -515,8 +523,11 @@ export async function processEvent(config, event, adapter, { comments = null, re
     // same verdict — the item is queued in that case so the deferred portion
     // is tracked, but the already-executed actions are not undone or re-run.
     if (deferredQueueReason !== null) {
+      let labelsAppliedAt = null;
       try {
-        await _applyLabels(config, event, assessment, adapter, 'queued');
+        if (await _applyLabels(config, event, assessment, adapter, 'queued')) {
+          labelsAppliedAt = new Date().toISOString();
+        }
       } catch (labelErr) {
         console.warn(`[pipeline] label_item failed for event ${eventId}: ${labelErr.message}`);
       }
@@ -529,6 +540,7 @@ export async function processEvent(config, event, adapter, { comments = null, re
           dispatch_results,
           reassessed_from: reassessedFrom,
           consumed_comment: consumedComment,
+          labels_applied_at: labelsAppliedAt,
         });
       } catch (queueErr) {
         console.warn(`[pipeline] enqueue failed for event ${eventId}: ${queueErr.message}`);
@@ -548,8 +560,11 @@ export async function processEvent(config, event, adapter, { comments = null, re
     }
 
     // Successfully dispatched — apply labels unconditionally.
+    let labelsAppliedAt = null;
     try {
-      await _applyLabels(config, event, assessment, adapter, 'dispatched');
+      if (await _applyLabels(config, event, assessment, adapter, 'dispatched')) {
+        labelsAppliedAt = new Date().toISOString();
+      }
     } catch (labelErr) {
       console.warn(`[pipeline] label_item failed for event ${eventId}: ${labelErr.message}`);
     }
@@ -568,6 +583,7 @@ export async function processEvent(config, event, adapter, { comments = null, re
           consumed_comment: consumedComment,
           resolved_status: 'dispatched',
           resolved_action: actions_taken.join(','),
+          labels_applied_at: labelsAppliedAt,
         });
       } catch (queueErr) {
         console.warn(`[pipeline] could not record dispatched re-assessment for event ${eventId}: ${queueErr.message}`);
@@ -768,6 +784,11 @@ export async function runPipeline(config, events, adapter) {
       }
     }
   }
+
+  // One-time completion of post-acceptance work legacy items missed (src/backfill.js).
+  // Runs before the event loop so an accepted item is judged by the entry it has now,
+  // not by one this poll is about to append; re-assessments above already count.
+  await runBackfill(config, events, adapter, { filterTrustedLabels: _filterTrustedAxisLabels });
 
   for (const event of events) {
     if (skipEventIds.has(event.id)) {

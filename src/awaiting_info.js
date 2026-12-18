@@ -150,6 +150,17 @@ function _isNonBotComment(comment) {
 }
 
 /**
+ * True when any comment in a list_comments() result was authored by a bot
+ * account, by the same signal as _isNonBotComment.
+ *
+ * @param {object[]} comments
+ * @returns {boolean}
+ */
+export function hasBotComment(comments) {
+  return (comments ?? []).some((comment) => !_isNonBotComment(comment));
+}
+
+/**
  * Return the last (most recent) comment in a list_comments() result, or null
  * for an empty list. list_comments() returns comments in the provider's
  * natural (chronological, oldest-first) order, matching GitHub's API and the

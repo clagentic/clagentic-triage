@@ -95,25 +95,25 @@ const LABEL_ROWS = [
   {
     name: 'approve applies labels after the action classes with auto_label false (AC1)',
     command: 'approve', classes: ['respond', 'dispatch'],
-    labels: ['kind/bug', 'priority/p1'],
+    labels: ['kind/bug', 'priority/p1'], marked: true,
     expect: [['post_comment'], ['label_item', ['kind/bug', 'priority/p1']]],
   },
   {
     name: 'override to dispatch applies labels (AC2)',
     command: 'override', classes: ['respond'],
-    labels: ['kind/bug'],
+    labels: ['kind/bug'], marked: true,
     expect: [['label_item', ['kind/bug']]],
   },
   {
     name: 'single-status invariant: stale status label removed before the new one is applied',
     command: 'approve', classes: ['respond'],
-    labels: ['status/accepted', 'kind/bug'], current: ['status/needs-triage'],
+    labels: ['status/accepted', 'kind/bug'], current: ['status/needs-triage'], marked: true,
     expect: [['post_comment'], ['unlabel_item', 'status/needs-triage'], ['label_item', ['status/accepted', 'kind/bug']]],
   },
   {
     name: 'untrusted axis is filtered by the shared trusted-axis gate',
     command: 'approve', classes: ['respond'],
-    labels: ['kind/bug', 'area/core'], configExtra: { label_auto_approve: ['kind'] },
+    labels: ['kind/bug', 'area/core'], configExtra: { label_auto_approve: ['kind'] }, marked: true,
     expect: [['post_comment'], ['label_item', ['kind/bug']]],
   },
   {
@@ -158,6 +158,7 @@ describe('CLI approve/override label application', () => {
       if (row.warn) assert.match(stderr, row.warn);
       const [resolved] = await readAll(config);
       assert.notEqual(resolved.status, 'pending');
+      assert.equal(typeof resolved.labels_applied_at === 'string', row.marked ?? false, 'labels_applied_at (AC7)');
     });
   }
 });
@@ -199,7 +200,11 @@ describe('CLI label verb', () => {
 
       assert.equal(stderr, '');
       assert.deepEqual(calls, row.expect, 'no post_comment, dispatch or other action');
-      assert.deepEqual(await readAll(config), before);
+      // Only the bookkeeping marker may differ; status, resolution and assessment are unchanged.
+      const [after] = await readAll(config);
+      assert.equal(typeof after.labels_applied_at, 'string', 'labels_applied_at recorded (AC7)');
+      const { labels_applied_at: _marker, ...rest } = after;
+      assert.deepEqual(rest, before[0]);
     });
   }
 });

@@ -169,6 +169,30 @@ Set to `null` or an empty string to disable the fallback, in which case an
 accept + `dispatch` verdict with no model body is left unchanged. See
 `docs/ACTION_CLASSES.md`.
 
+#### Post-acceptance backfill
+
+Every poll, before new events are assessed, the pipeline completes post-acceptance
+work that legacy accepted items missed. It looks only at the newest queue entry
+per event, and only when that entry is approved, overridden or dispatched, has
+verdict `accept`, and its issue is in the poll's open events. Two independent
+halves, each recorded by a marker on the queue item so it happens once per item:
+
+- Labels (`labels_applied_at`): the item's assessed non-`status/*` labels, through
+  the `label_auto_approve` axis filter, that are missing from the live item are
+  applied. `status/*` labels are never touched. Labels a maintainer removes later
+  are not re-applied, because the marker is set. `approve`, `override`, `label`
+  and the pipeline's own label application set the same marker.
+- Acknowledgment (`acknowledged_at`): for an issue whose executed actions
+  included `dispatch` but not `respond`, `acknowledgment_body` is posted once if
+  the thread has no bot comment. A bot comment already in the thread counts as
+  acknowledged and sets the marker without posting. An empty or null
+  `acknowledgment_body` disables this half and sets no marker.
+
+Each action logs one `[backfill]` line naming `repo#number`, the item id and what
+was done or skipped. A failure warns and leaves the marker unset, so the next poll
+retries; other items are still processed. Markers are written with `markItem`
+and never change an item's status, resolution, assessment or event.
+
 ### `auto_approve`
 
 List of action classes that execute immediately without human review:
