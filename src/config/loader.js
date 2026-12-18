@@ -117,6 +117,10 @@ function defaults() {
     allow_auto_pr_approval: false,  // RT-002: explicit opt-in required before approve class works
     allow_overprivileged_token: false,  // explicit acknowledgement that a broad-scope PAT is intentional
     pending_queue: '.triage/pending.jsonl',
+    // Cross-process queue write lock (see src/queue.js): how long a writer waits
+    // before throwing lock_timeout, and the age after which a lock is stale.
+    queue_lock_timeout_ms: 10000,
+    queue_lock_stale_ms: 60000,
     dispatchers: [],
     hooks: [],
     webhooks: {
@@ -432,6 +436,19 @@ function configFromEnv(env) {
     out.confidence_threshold = parsed;
   }
 
+  for (const [envName, key] of [
+    ['CLAGENTIC_TRIAGE_QUEUE_LOCK_TIMEOUT_MS', 'queue_lock_timeout_ms'],
+    ['CLAGENTIC_TRIAGE_QUEUE_LOCK_STALE_MS', 'queue_lock_stale_ms'],
+  ]) {
+    if (env[envName] !== undefined) {
+      const parsed = parseInt(env[envName], 10);
+      if (isNaN(parsed)) {
+        throw new ConfigError(`${envName} must be an integer, got: ${env[envName]}`);
+      }
+      out[key] = parsed;
+    }
+  }
+
   if (env.CLAGENTIC_TRIAGE_ACKNOWLEDGMENT_BODY !== undefined) {
     out.acknowledgment_body = env.CLAGENTIC_TRIAGE_ACKNOWLEDGMENT_BODY;
   }
@@ -540,6 +557,12 @@ function validate(cfg) {
     throw new ConfigError(
       `confidence_threshold must be a number between 0 and 1. Got: ${cfg.confidence_threshold}`,
     );
+  }
+
+  for (const key of ['queue_lock_timeout_ms', 'queue_lock_stale_ms']) {
+    if (!Number.isInteger(cfg[key]) || cfg[key] <= 0) {
+      throw new ConfigError(`${key} must be a positive integer. Got: ${cfg[key]}`);
+    }
   }
 
   for (const action of cfg.auto_approve) {

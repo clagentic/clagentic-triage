@@ -6,13 +6,17 @@
 
 import { test, describe } from 'node:test';
 import assert from 'node:assert/strict';
-import { readFile, writeFile, rm, mkdir } from 'fs/promises';
+import { readFile, writeFile, rm, mkdir, readdir } from 'fs/promises';
 import { existsSync } from 'fs';
 import { join, dirname } from 'path';
+import { fileURLToPath } from 'url';
 import { tmpdir } from 'os';
 import { randomBytes } from 'crypto';
+import { spawn } from 'child_process';
 
-import { enqueue, readAll, listItems, resolveItem, getLifecycleState, QueueError } from '../src/queue.js';
+import { enqueue, readAll, listItems, resolveItem, markItem, getLifecycleState, QueueError } from '../src/queue.js';
+
+const WRITER = join(dirname(fileURLToPath(import.meta.url)), 'fixtures', 'queue-writer.mjs');
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -228,6 +232,129 @@ describe('resolveItem', () => {
         return true;
       },
     );
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Cross-process write lock and atomic rewrites
+// ---------------------------------------------------------------------------
+
+function runWriter(mode, queuePath, count) {
+  return new Promise((resolve, reject) => {
+    const child = spawn(process.execPath, [WRITER, mode, queuePath, String(count)], { stdio: ['ignore', 'ignore', 'pipe'] });
+    let stderr = '';
+    child.stderr.on('data', (d) => { stderr += d; });
+    child.on('error', reject);
+    child.on('close', (code) => (code === 0 ? resolve() : reject(new Error(`${mode} writer exited ${code}: ${stderr}`))));
+  });
+}
+
+async function deadPid() {
+  const child = spawn(process.execPath, ['-e', '']);
+  await new Promise((resolve) => child.on('close', resolve));
+  return child.pid;
+}
+
+describe('queue write lock', () => {
+  test('AC1: two writer processes lose no enqueue, resolution or marker', async () => {
+    const queuePath = tmpQueuePath();
+    const n = 25;
+
+    await Promise.all([runWriter('enqueue', queuePath, n), runWriter('resolve', queuePath, n)]);
+
+    const raw = (await readFile(queuePath, 'utf8')).split('\n').filter((l) => l.length > 0);
+    assert.equal(raw.length, n, 'every enqueued item is present');
+    const items = raw.map((l) => JSON.parse(l));
+    assert.equal(items.filter((i) => i.status === 'approved').length, n, 'every resolution is present');
+    assert.equal(items.filter((i) => typeof i.acknowledged_at === 'string').length, n, 'every marker is present');
+    assert.equal(existsSync(`${queuePath}.lock`), false, 'lock released');
+  });
+
+  const lockCases = [
+    {
+      name: 'AC2: a lock left by a dead process is broken with a warning',
+      lock: async () => ({ pid: await deadPid(), acquired_at: new Date().toISOString() }),
+      cfg: {},
+      expectOk: true,
+    },
+    {
+      name: 'AC2: a live-owner lock older than the stale threshold is broken',
+      lock: async () => ({ pid: process.pid, acquired_at: new Date(Date.now() - 60000).toISOString() }),
+      cfg: { queue_lock_stale_ms: 1000 },
+      expectOk: true,
+    },
+    {
+      name: 'AC3: a live lock held past the timeout throws lock_timeout and writes nothing',
+      lock: async () => ({ pid: process.pid, acquired_at: new Date().toISOString() }),
+      cfg: { queue_lock_timeout_ms: 150 },
+      expectOk: false,
+    },
+  ];
+
+  for (const c of lockCases) {
+    test(c.name, async (t) => {
+      const queuePath = tmpQueuePath();
+      const lockPath = `${queuePath}.lock`;
+      await mkdir(dirname(queuePath), { recursive: true });
+      await writeFile(lockPath, JSON.stringify(await c.lock()), 'utf8');
+      const warn = t.mock.method(console, 'warn', () => {});
+      const config = { ...makeConfig(queuePath), ...c.cfg };
+      const call = () => enqueue(config, { event: makeEvent(), assessment: makeAssessment(), queue_reason: 'dispatch' });
+
+      if (c.expectOk) {
+        await call();
+        assert.equal((await readAll(config)).length, 1);
+        assert.ok(warn.mock.calls.some((m) => String(m.arguments[0]).includes(lockPath)), 'warning names the lock');
+        assert.equal(existsSync(lockPath), false, 'lock released after the write');
+      } else {
+        await assert.rejects(call, (err) => {
+          assert.ok(err instanceof QueueError);
+          assert.equal(err.code, 'lock_timeout');
+          assert.ok(err.message.includes(lockPath), 'message names the lock path');
+          return true;
+        });
+        assert.equal(existsSync(queuePath), false, 'nothing written');
+        assert.equal(existsSync(lockPath), true, 'the other holder keeps its lock');
+      }
+    });
+  }
+
+  test('AC4: a throw inside the lock releases it and propagates the original error', async () => {
+    const config = makeConfig(tmpQueuePath());
+    const item = await enqueue(config, { event: makeEvent(), assessment: makeAssessment(), queue_reason: 'escalate' });
+    await resolveItem(config, item.id, { action: 'approved' });
+
+    await assert.rejects(
+      () => resolveItem(config, item.id, { action: 'rejected' }),
+      (err) => err instanceof QueueError && err.code === 'already_resolved',
+    );
+    assert.equal(existsSync(`${config.pending_queue}.lock`), false);
+  });
+
+  test('AC5: readers see a whole file during rewrites, and no temp file is left', async () => {
+    const config = makeConfig(tmpQueuePath());
+    const ids = [];
+    for (let i = 0; i < 30; i++) {
+      ids.push((await enqueue(config, { event: makeEvent(`e${i}`), assessment: makeAssessment(), queue_reason: 'dispatch' })).id);
+    }
+
+    let writing = true;
+    const writer = (async () => {
+      for (let round = 0; round < 15; round++) {
+        await markItem(config, ids[round], { acknowledged_at: new Date().toISOString() });
+      }
+      writing = false;
+    })();
+    const counts = [];
+    while (writing) {
+      counts.push((await readAll(config)).length);
+    }
+    await writer;
+
+    assert.ok(counts.length > 0);
+    assert.ok(counts.every((c) => c === 30), `every read saw all 30 items, got ${[...new Set(counts)]}`);
+    const leftovers = (await readdir(dirname(config.pending_queue))).filter((f) => f.endsWith('.tmp'));
+    assert.deepEqual(leftovers, []);
   });
 });
 

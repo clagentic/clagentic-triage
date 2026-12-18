@@ -158,6 +158,20 @@ Default: `0.7`. Verdicts with confidence below this value are always routed to
 the HITL pending queue, regardless of `auto_approve` configuration. This gate
 cannot be bypassed by `auto_approve`.
 
+### `queue_lock_timeout_ms` and `queue_lock_stale_ms`
+
+Every write to the pending queue file (`pending_queue`) is serialised across
+processes by a sibling lock file, `<pending_queue>.lock`, so the watch service
+and CLI commands can write at the same time without losing updates. Readers
+take no lock. Full rewrites go through a temp file and an atomic rename.
+
+| Field | Env | Default | Description |
+|---|---|---|---|
+| `queue_lock_timeout_ms` | `CLAGENTIC_TRIAGE_QUEUE_LOCK_TIMEOUT_MS` | `10000` | How long a writer waits for the lock before failing with a `lock_timeout` error that names the lock file. |
+| `queue_lock_stale_ms` | `CLAGENTIC_TRIAGE_QUEUE_LOCK_STALE_MS` | `60000` | A lock older than this, or whose owner process no longer exists, is broken with a warning. Keep it well above `queue_lock_timeout_ms` plus the longest expected write. |
+
+Both must be positive integers.
+
 ### `acknowledgment_body`
 
 Env: `CLAGENTIC_TRIAGE_ACKNOWLEDGMENT_BODY`. Default: a short generic
@@ -570,6 +584,8 @@ posting a second warning.
 | `CLAGENTIC_TRIAGE_RELEASE_COMMENT_TEMPLATE` | `release_notify.comment_template` | |
 | `CLAGENTIC_TRIAGE_CONFIDENCE_THRESHOLD` | `confidence_threshold` | float 0–1 |
 | `CLAGENTIC_TRIAGE_ACKNOWLEDGMENT_BODY` | `acknowledgment_body` | string; empty disables |
+| `CLAGENTIC_TRIAGE_QUEUE_LOCK_TIMEOUT_MS` | `queue_lock_timeout_ms` | integer |
+| `CLAGENTIC_TRIAGE_QUEUE_LOCK_STALE_MS` | `queue_lock_stale_ms` | integer |
 | `CLAGENTIC_TRIAGE_LABEL_AUTO_APPROVE` | `label_auto_approve` | comma-separated axis names |
 | `CLAGENTIC_TRIAGE_STALE_ENABLED` | `stale.enabled` | `"true"`/`"false"` |
 | `CLAGENTIC_TRIAGE_STALE_NEEDS_INFO_DAYS` | `stale.needs_info_days` | integer |
