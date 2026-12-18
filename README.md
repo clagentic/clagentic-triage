@@ -136,6 +136,27 @@ in place of the one the LLM suggested. Not every class is valid for every
 event type — `approve` and `request_changes` are PR-only. See
 [docs/ACTION_CLASSES.md](docs/ACTION_CLASSES.md) for the full matrix.
 
+`approve` and `override` refuse an item that is not pending, naming its
+status, before taking any action. Two verbs cover the resolved-item cases:
+
+```
+clagentic-triage label <id>
+clagentic-triage retriage <id>
+```
+
+`label` applies the item's stored suggested labels (same trusted-axis filter
+and single-status rule as `approve`) for an item in any status; it runs no
+action class and leaves the item unchanged. `retriage` assesses the item's
+issue or PR again with its current comments folded in and queues or
+dispatches the fresh verdict, which records the old item id. A pending item
+is marked `superseded`; a resolved item is left as is.
+
+Every assessment folds the issue's existing comments (oldest first, each
+attributed to its author) into the body the assessor sees; no comment fetch is
+made when the provider reports zero comments. A resolved `needs_changes`
+item whose issue is updated after it was resolved is checked for a new
+non-bot reply on the poll, and a reply produces a fresh verdict.
+
 ## Configuration
 
 Configuration is loaded from environment variables (`CLAGENTIC_TRIAGE_*` prefix),

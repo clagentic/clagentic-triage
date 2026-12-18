@@ -189,12 +189,89 @@ function _lastComment(comments) {
  */
 export async function findQualifyingReply(config, adapter, item) {
   const comments = await adapter.list_comments(config, item.event);
-  const last = _lastComment(comments);
+  return qualifyingReplyFrom(comments, item);
+}
 
+/**
+ * The marker an enqueued item records for the last comment its assessment
+ * consumed, so the same comment never qualifies as a reply again.
+ *
+ * @param {object[]} comments - the thread the assessment saw, oldest first
+ * @returns {{ id: number|null, created_at: string|null }|null}
+ */
+export function consumedCommentMarker(comments) {
+  const last = _lastComment(comments ?? []);
+  return last === null ? null : { id: last.id ?? null, created_at: last.created_at ?? null };
+}
+
+/**
+ * True when `comment` is newer than what the item has already seen. With a
+ * consumed-comment marker that is the marker. Without one, a resolved item
+ * has seen everything up to its resolved_at (a reply older than that was
+ * already in front of whoever resolved it), so the reply must postdate it;
+ * a pending item with no marker keeps today's behaviour. A pair with neither
+ * comparable ids nor timestamps is treated as newer rather than guessed at.
+ */
+function _isNewerThanMarker(comment, item) {
+  const marker = item?.consumed_comment;
+  if (!marker) {
+    const commentAt = Date.parse(comment.created_at ?? '');
+    const resolvedAt = Date.parse(item?.resolved_at ?? '');
+    return Number.isFinite(commentAt) && Number.isFinite(resolvedAt) ? commentAt > resolvedAt : true;
+  }
+  if (typeof comment.id === 'number' && typeof marker.id === 'number') {
+    return comment.id > marker.id;
+  }
+  const commentAt = Date.parse(comment.created_at ?? '');
+  const markerAt = Date.parse(marker.created_at ?? '');
+  if (Number.isFinite(commentAt) && Number.isFinite(markerAt)) {
+    return commentAt > markerAt;
+  }
+  return true;
+}
+
+/**
+ * The qualifying reply in an already-fetched comment list: the last comment
+ * when it is not the bot's own and, when `item` records a consumed comment,
+ * newer than it; else null. Shared by the pending awaiting_info scan and the
+ * terminal-item reply-check so both apply one signal.
+ *
+ * @param {object[]} comments - list_comments() result, oldest first
+ * @param {object|null} [item] - queue item whose `consumed_comment` marker bounds the reply
+ * @returns {object|null}
+ */
+export function qualifyingReplyFrom(comments, item = null) {
+  const last = _lastComment(comments);
   if (last === null || !_isNonBotComment(last)) {
     return null;
   }
-  return last;
+  return _isNewerThanMarker(last, item) ? last : null;
+}
+
+/**
+ * Fold comments into an event's body, oldest first, each attributed to its
+ * author. This is the one construction every assessment of an issue with an
+ * existing thread goes through (first-time poll, awaiting_info reply,
+ * terminal reply-check, retriage): enrich()/assess() have no separate
+ * conversation input, so the thread rides in the body.
+ *
+ * @param {object} event
+ * @param {object[]} comments - list_comments() result, oldest first
+ * @returns {object} a new event; the input is not mutated
+ */
+export function foldCommentsIntoEvent(event, comments) {
+  const original = event.body ?? '';
+  let body = original;
+  for (const comment of comments) {
+    const author = comment.user?.login ?? 'someone';
+    const block = `---\nReply from @${author}:\n${comment.body ?? ''}`;
+    // Items queued before the body was kept unfolded already carry their reply
+    // folded in; folding it again would show the assessor the reply twice.
+    if (!original.includes(block)) {
+      body += `\n\n${block}`;
+    }
+  }
+  return { ...event, body };
 }
 
 /**
@@ -216,15 +293,15 @@ export async function findQualifyingReply(config, adapter, item) {
  * @param {object} deps
  * @param {(config: object, event: object, adapter: object) => Promise<object>} deps.enrich
  * @param {(config: object, enrichedEvent: object) => Promise<object>} deps.assess
+ * @param {object[]|null} [comments] - the thread the reply was found in; all of it is folded.
+ *   Null folds only `reply`.
  * @returns {Promise<{ resolved_id: string, new_item: object|null, should_dispatch: boolean }>}
  */
-export async function reassessAwaitingInfoItem(config, adapter, item, reply, { enrich, assess }) {
-  const replyAuthor = reply.user?.login ?? 'someone';
-  const replyBody = reply.body ?? '';
-  const eventWithReply = {
-    ...item.event,
-    body: `${item.event.body ?? ''}\n\n---\nReply from @${replyAuthor}:\n${replyBody}`,
-  };
+export async function reassessAwaitingInfoItem(config, adapter, item, reply, { enrich, assess }, comments = null) {
+  // The whole current thread is folded: the queued body is the unfolded original, so an
+  // earlier round's reply is only in the assessor's input if it is folded again here.
+  // The consumed_comment marker decides whether to reassess, never what the assessor sees.
+  const eventWithReply = foldCommentsIntoEvent(item.event, comments?.length > 0 ? comments : [reply]);
 
   const enrichedEvent = await enrich(config, eventWithReply, adapter);
   const freshAssessment = await assess(config, enrichedEvent);
@@ -251,7 +328,14 @@ export async function reassessAwaitingInfoItem(config, adapter, item, reply, { e
 
   let newItem = null;
   if (!should_dispatch) {
-    newItem = await enqueue(config, { event: enrichedEvent, assessment: freshAssessment, queue_reason: queueReason });
+    // The queued record keeps the unfolded body so a later re-assessment folds
+    // the live thread once, not on top of an earlier fold.
+    newItem = await enqueue(config, {
+      event: { ...enrichedEvent, body: item.event.body },
+      assessment: freshAssessment,
+      queue_reason: queueReason,
+      consumed_comment: consumedCommentMarker([reply]),
+    });
   }
 
   return { resolved_id: item.id, new_item: newItem, should_dispatch };
@@ -288,11 +372,12 @@ export async function processAwaitingInfoItems(config, adapter, awaitingInfoItem
 
   for (const item of awaitingInfoItems) {
     try {
-      const reply = await findQualifyingReply(config, adapter, item);
+      const comments = await adapter.list_comments(config, item.event);
+      const reply = qualifyingReplyFrom(comments, item);
       if (reply === null) {
         continue; // no reply yet — leave untouched for stale.js's idle timeline
       }
-      const result = await reassessAwaitingInfoItem(config, adapter, item, reply, { enrich, assess });
+      const result = await reassessAwaitingInfoItem(config, adapter, item, reply, { enrich, assess }, comments);
       reassessed.push(result);
     } catch (err) {
       console.warn(`[awaiting_info] re-assessment failed for item ${item.id}: ${err.message}`);

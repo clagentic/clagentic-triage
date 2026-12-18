@@ -1014,3 +1014,218 @@ describe('runPipeline — awaiting_info reply detection (lr-910ca2)', () => {
     assert.equal(all.length, 1, 'no duplicate entry should have been created');
   });
 });
+
+// ---------------------------------------------------------------------------
+// runPipeline — comment folding and terminal reply-check (lr-7c8d17, lr-fd56bc)
+//
+// Real runPipeline, real enrich/assess (against a local model stub), real
+// temp-file queue, stub adapter. Each row seeds at most one queue item, polls
+// one event, and asserts the list_comments volume, what the assessor saw, and
+// what the queue holds afterwards.
+// ---------------------------------------------------------------------------
+
+import { resolveItem as _resolveItem } from '../src/queue.js';
+import { startLlmStub, NEEDS_INFO_VERDICT } from './fixtures/llm-stub.js';
+
+const REPORTER = { id: 101, user: { login: 'reporter', type: 'User' }, body: 'running console v2.3.4', created_at: '2026-12-01T00:00:00Z' };
+// A reply posted after any resolution in these rows (resolved_at is the test clock).
+const REPORTER_NEW = { ...REPORTER, id: 102, created_at: '2099-01-01T00:00:00Z' };
+const DISPATCH_VERDICT = {
+  verdict: 'accept',
+  confidence: 0.9,
+  reasoning: 'Answered.',
+  suggested_action: { classes: ['respond'], body: 'Thanks, noted.', dispatch_target: null, labels: [] },
+};
+// Executes with no comment: the case where nothing in the thread shows it was consumed.
+const CLOSE_VERDICT = {
+  ...DISPATCH_VERDICT,
+  suggested_action: { classes: ['close'], body: null, dispatch_target: null, labels: [] },
+};
+const BOT = { user: { login: 'clagentic-triage[bot]', type: 'Bot' }, body: 'Which version?' };
+const LONG_AGO = '2000-01-01T00:00:00Z';
+const FAR_FUTURE = '2099-01-01T00:00:00Z';
+
+const THREAD_ROWS = [
+  {
+    name: 'first poll with comment_count 1 folds the comment with its author (AC1)',
+    event: { comment_count: 1 }, comments: [REPORTER],
+    listCalls: 1, prompt: [/@reporter/, /v2\.3\.4/], fresh: 'awaiting_info',
+  },
+  {
+    name: 'comment_count 0 makes no list_comments call (AC2)',
+    event: { comment_count: 0 }, comments: [REPORTER],
+    listCalls: 0, prompt: [], notPrompt: [/v2\.3\.4/], fresh: 'awaiting_info',
+  },
+  {
+    name: 'pending awaiting_info item with a non-bot last comment is superseded and re-assessed (AC3)',
+    seed: { status: 'pending' }, poll: false, comments: [REPORTER],
+    listCalls: 1, prompt: [/@reporter/, /v2\.3\.4/], fresh: 'awaiting_info', old: 'superseded',
+  },
+  {
+    name: 'approved needs_changes item updated after resolution is re-assessed and linked, old entry unchanged (AC4)',
+    seed: { status: 'approved' }, event: { comment_count: 1, metadata: { updated_at: FAR_FUTURE } }, comments: [REPORTER_NEW],
+    listCalls: 1, prompt: [/@reporter/, /v2\.3\.4/], fresh: 'awaiting_info', old: 'approved', linked: true,
+  },
+  {
+    name: 'overridden needs_changes item is reply-checked the same way (AC4)',
+    seed: { status: 'overridden' }, event: { comment_count: 1, metadata: { updated_at: FAR_FUTURE } }, comments: [REPORTER_NEW],
+    listCalls: 1, prompt: [/v2\.3\.4/], fresh: 'awaiting_info', old: 'overridden', linked: true,
+  },
+  {
+    name: 'two polls over the same thread produce exactly one reassessment (consumed-comment marker)',
+    seed: { status: 'pending' }, poll: false, polls: 2, comments: [REPORTER],
+    listCalls: 2, assessCalls: 1, prompt: [/v2\.3\.4/], fresh: 'awaiting_info', old: 'superseded',
+  },
+  {
+    name: 'two polls over a resolved item thread produce exactly one reassessment (consumed-comment marker)',
+    seed: { status: 'approved' }, event: { comment_count: 1, metadata: { updated_at: FAR_FUTURE } },
+    polls: 2, comments: [REPORTER_NEW], listCalls: 2, assessCalls: 1, prompt: [/v2\.3\.4/], fresh: 'awaiting_info', old: 'approved',
+  },
+  {
+    name: 'the whole thread reaches the assessor, including comments before the item marker',
+    seed: { status: 'pending', marker: { id: 101, created_at: REPORTER.created_at } }, poll: false,
+    comments: [
+      REPORTER,
+      { id: 103, user: { login: 'alice', type: 'User' }, body: 'extra detail alpha', created_at: '2026-12-02T00:00:00Z' },
+      { id: 104, user: { login: 'bob', type: 'User' }, body: 'extra detail beta', created_at: '2026-12-03T00:00:00Z' },
+    ],
+    listCalls: 1, prompt: [/v2\.3\.4[\s\S]*@alice[\s\S]*alpha[\s\S]*@bob[\s\S]*beta/], fresh: 'awaiting_info', old: 'superseded',
+  },
+  {
+    name: 'a legacy item whose body already carries the folded reply sees that reply once',
+    seed: { status: 'pending', body: 'It does not work.\n\n---\nReply from @reporter:\nrunning console v2.3.4' },
+    poll: false, comments: [REPORTER],
+    listCalls: 1, assessCalls: 1, prompt: [], promptOnce: /running console v2\.3\.4/g, fresh: 'awaiting_info', old: 'superseded',
+  },
+  {
+    name: 'an older overridden entry does not shadow a newer rejected one: the event is re-assessed exactly once',
+    seed: { status: 'overridden' }, event: { comment_count: 1, metadata: { updated_at: FAR_FUTURE } }, comments: [REPORTER_NEW],
+    rejectNewestAfterFirst: true,
+    polls: 3, listCalls: 3, assessCalls: 2, freshCount: 2, fresh: 'awaiting_info', prompt: [/v2\.3\.4/], old: 'overridden',
+  },
+  {
+    name: 'a second question/reply round reassesses with both replies in the input',
+    seed: { status: 'pending' }, poll: false, polls: 2, comments: [REPORTER],
+    between: [BOT, { id: 105, user: { login: 'reporter', type: 'User' }, body: 'second answer gamma', created_at: '2026-12-05T00:00:00Z' }],
+    listCalls: 2, assessCalls: 2, freshCount: 2, fresh: 'awaiting_info', prompt: [/v2\.3\.4/],
+    lastPrompt: [/v2\.3\.4[\s\S]*gamma/], old: 'superseded',
+  },
+  {
+    name: 'an unmarked terminal item ignores a reply that predates its resolution',
+    seed: { status: 'approved' }, event: { comment_count: 1, metadata: { updated_at: FAR_FUTURE } }, comments: [REPORTER],
+    listCalls: 1, assessCalls: 0, prompt: [], old: 'approved',
+  },
+  {
+    name: 'a terminal item whose fresh verdict dispatches and a second updated poll make exactly one reassessment',
+    seed: { status: 'approved' }, event: { comment_count: 1, metadata: { updated_at: FAR_FUTURE } }, comments: [REPORTER_NEW],
+    verdict: DISPATCH_VERDICT, autoApprove: ['respond'], botReplies: true,
+    polls: 2, listCalls: 1, assessCalls: 1, prompt: [/v2\.3\.4/], old: 'approved', freshStatus: 'dispatched',
+  },
+  {
+    name: 'a terminal item whose fresh verdict executes with no comment and no enqueue is recorded, so a second updated poll assesses nothing',
+    seed: { status: 'approved' }, event: { comment_count: 1, metadata: { updated_at: FAR_FUTURE } }, comments: [REPORTER_NEW],
+    verdict: CLOSE_VERDICT, autoApprove: ['close'],
+    polls: 2, listCalls: 1, assessCalls: 1, prompt: [/v2\.3\.4/], old: 'approved', freshStatus: 'dispatched',
+  },
+  {
+    name: 'terminal item whose last comment is the bot enqueues nothing (AC5)',
+    seed: { status: 'approved' }, event: { comment_count: 2, metadata: { updated_at: FAR_FUTURE } }, comments: [REPORTER, BOT],
+    listCalls: 1, prompt: [], old: 'approved',
+  },
+  {
+    name: 'terminal item whose event is not updated after resolution makes no list_comments call (AC5)',
+    seed: { status: 'approved' }, event: { comment_count: 1, metadata: { updated_at: LONG_AGO } }, comments: [REPORTER],
+    listCalls: 0, prompt: [], old: 'approved',
+  },
+  {
+    name: 'a terminal item that already has a fresh pending entry is not reply-checked again',
+    seed: { status: 'approved', pendingAfter: true }, event: { comment_count: 1, metadata: { updated_at: FAR_FUTURE } }, comments: [REPORTER],
+    listCalls: 0, prompt: [], old: 'approved',
+  },
+];
+
+describe('runPipeline — comment folding and terminal reply-check', () => {
+  for (const row of THREAD_ROWS) {
+    it(row.name, async () => {
+      const stub = await startLlmStub(row.verdict ?? NEEDS_INFO_VERDICT);
+      try {
+        const config = makeConfig({
+          auto_approve: row.autoApprove ?? [],
+          pending_queue: _tmpQueuePath(),
+          runner: 'openai-compatible',
+          runner_url: stub.url,
+          model: 'm',
+          github_token: () => null,
+        });
+        const parked = {
+          event: makeEvent({ id: 'owner/repo#328', number: 328, body: row.seed?.body ?? 'It does not work.' }),
+          assessment: makeAssessment({
+            verdict: 'needs_changes',
+            suggested_action: { classes: ['respond'], body: 'Which version?', dispatch_target: null, labels: [] },
+          }),
+        };
+        let seeded = null;
+        if (row.seed) {
+          seeded = await _enqueue(config, { ...parked, queue_reason: 'awaiting_info', consumed_comment: row.seed.marker ?? null });
+          if (row.seed.status !== 'pending') {
+            seeded = await _resolveItem(config, seeded.id, { action: row.seed.status, resolved_action_class: 'respond' });
+          }
+          if (row.seed.pendingAfter) {
+            await _enqueue(config, { ...parked, queue_reason: 'awaiting_approval' });
+          }
+        }
+        const before = await _readAll(config);
+
+        let listCalls = 0;
+        // The thread is mutable so a dispatched respond lands in it, as on the provider.
+        const thread = [...row.comments];
+        const adapter = makeAdapter({
+          list_comments: async () => { listCalls += 1; return thread; },
+          post_comment: async () => { if (row.botReplies) thread.push(BOT); },
+        });
+        const polled = row.poll === false
+          ? []
+          : [makeEvent({ id: 'owner/repo#328', number: 328, body: 'It does not work.', ...row.event })];
+
+        let errors = [];
+        for (let poll = 0; poll < (row.polls ?? 1); poll += 1) {
+          ({ errors } = await runPipeline(config, polled, adapter));
+          assert.equal(errors.length, 0);
+          if (poll === 0) thread.push(...(row.between ?? []));
+          if (poll === 0 && row.rejectNewestAfterFirst) {
+            const newest = (await _readAll(config)).at(-1);
+            await _resolveItem(config, newest.id, { action: 'rejected' });
+          }
+        }
+
+        assert.equal(listCalls, row.listCalls);
+        for (const re of row.lastPrompt ?? []) assert.match(stub.prompts.at(-1), re);
+        if (row.promptOnce) assert.equal((stub.prompts[0].match(row.promptOnce) ?? []).length, 1);
+        if (row.assessCalls !== undefined) assert.equal(stub.prompts.length, row.assessCalls);
+        for (const re of row.prompt) assert.match(stub.prompts.join('\n'), re);
+        for (const re of row.notPrompt ?? []) assert.doesNotMatch(stub.prompts.join('\n'), re);
+
+        const after = await _readAll(config);
+        const fresh = after.filter((i) => !before.some((b) => b.id === i.id));
+        assert.equal(fresh.length, row.freshCount ?? (row.fresh || row.freshStatus ? 1 : 0));
+        if (row.freshStatus) {
+          assert.equal(fresh[0].status, row.freshStatus);
+          assert.equal(fresh[0].reassessed_from, seeded.id);
+          assert.equal(fresh[0].consumed_comment.id, row.comments.at(-1).id);
+        }
+        if (row.fresh) {
+          assert.equal(fresh[0].queue_reason, row.fresh);
+          assert.equal(fresh[0].event.body, row.seed?.body ?? 'It does not work.', 'the queued record keeps the stored body');
+          if (row.linked) assert.equal(fresh[0].reassessed_from, seeded.id);
+        }
+        if (row.old) {
+          const old = after.find((i) => i.id === seeded.id);
+          assert.equal(old.status, row.old);
+          if (row.old !== 'superseded') assert.deepEqual(old, seeded, 'a resolved entry is never mutated');
+        }
+      } finally {
+        await stub.close();
+      }
+    });
+  }
+});

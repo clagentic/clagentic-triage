@@ -178,21 +178,35 @@ async function writeLines(filePath, items) {
  * @param {object} opts.assessment         - Assessment
  * @param {string} opts.queue_reason       - 'awaiting_approval' | 'low_confidence' | 'dispatch' | 'escalate'
  * @param {Array|null} [opts.dispatch_results] - Per-dispatcher outcomes for 'dispatch'-class items
+ * @param {string|null} [opts.reassessed_from] - Id of the earlier item this verdict re-assesses
+ *   (a terminal item is never mutated; the link lives on the fresh item). Omitted from the record when null.
+ * @param {{id: number|null, created_at: string|null}|null} [opts.consumed_comment] - Last comment the
+ *   assessment saw; a reply must be newer to qualify again. Omitted from the record when null.
+ * @param {string|null} [opts.resolved_status] - Append the record already resolved with this status
+ *   (e.g. 'dispatched': a verdict that executed immediately and is recorded only so its
+ *   consumed_comment and link are the newest entry for the event). Null (default) appends 'pending'.
+ * @param {string|null} [opts.resolved_action] - Action classes executed, for a resolved record.
  * @returns {Promise<object>} The new queue item with id and queued_at filled in.
  */
-export async function enqueue(config, { event, assessment, queue_reason, dispatch_results = null }) {
+export async function enqueue(config, {
+  event, assessment, queue_reason, dispatch_results = null, reassessed_from = null, consumed_comment = null,
+  resolved_status = null, resolved_action = null,
+}) {
   const filePath = queuePath(config);
+  const now = new Date().toISOString();
 
   const item = {
     id: generateId(),
-    queued_at: new Date().toISOString(),
+    queued_at: now,
     queue_reason,
     event,
     assessment,
-    status: 'pending',
-    resolved_at: null,
-    resolved_action: null,
+    status: resolved_status ?? 'pending',
+    resolved_at: resolved_status ? now : null,
+    resolved_action: resolved_status ? resolved_action : null,
     dispatch_results,
+    ...(reassessed_from ? { reassessed_from } : {}),
+    ...(consumed_comment ? { consumed_comment } : {}),
   };
 
   await mkdir(dirname(filePath), { recursive: true });

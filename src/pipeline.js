@@ -20,7 +20,15 @@ import { dispatch } from './dispatchers/index.js';
 import { runHooks } from './hooks/index.js';
 import { recordTask } from './task_index.js';
 import { enforceSingleStatus, resolveVocabulary, isStatusLabel } from './labels.js';
-import { resolveQueueReason, needsInfoLabel, processAwaitingInfoItems } from './awaiting_info.js';
+import {
+  resolveQueueReason,
+  needsInfoLabel,
+  processAwaitingInfoItems,
+  isAwaitingInfoVerdict,
+  qualifyingReplyFrom,
+  consumedCommentMarker,
+  foldCommentsIntoEvent,
+} from './awaiting_info.js';
 
 // ---------------------------------------------------------------------------
 // Single-action execution (T7, lr-f0f2: extracted so classes[] can loop it)
@@ -353,6 +361,31 @@ async function _applyNeedsInfoLabel(config, event, adapter) {
 // ---------------------------------------------------------------------------
 
 /**
+ * Fetch an event's existing comments for folding into its first assessment.
+ *
+ * No API call when the provider reported zero comments (rate-limit sensitive,
+ * see lr-b3a052); a count that is absent means unknown, so the thread is
+ * fetched. A fetch failure degrades to an unfolded assessment: a missing
+ * thread must not stop an issue from being triaged.
+ *
+ * @param {object} config
+ * @param {object} event
+ * @param {object} adapter
+ * @returns {Promise<object[]>}
+ */
+export async function _fetchThread(config, event, adapter) {
+  if (typeof adapter.list_comments !== 'function' || event.comment_count === 0) {
+    return [];
+  }
+  try {
+    return await adapter.list_comments(config, event);
+  } catch (err) {
+    console.warn(`[pipeline] list_comments failed for event ${event?.id ?? '(unknown)'}: ${err.message}`);
+    return [];
+  }
+}
+
+/**
  * Process a single event through the full pipeline.
  *
  * Never throws — all errors are captured as PipelineResult with status='error'.
@@ -360,20 +393,34 @@ async function _applyNeedsInfoLabel(config, event, adapter) {
  * @param {object} config
  * @param {object} event    - Normalized Event from adapter
  * @param {object} adapter  - Source adapter
+ * @param {object} [opts]
+ * @param {object[]} [opts.comments] - Already-fetched thread (oldest first); skips the list_comments call
+ * @param {string|null} [opts.reassessedFrom] - Id of the earlier queue item this assessment follows up
  * @returns {Promise<object>} PipelineResult
  */
-export async function processEvent(config, event, adapter) {
+export async function processEvent(config, event, adapter, { comments = null, reassessedFrom = null } = {}) {
   const eventId = event?.id ?? '(unknown)';
 
   try {
+    // Stage 0: fold the issue's existing comments into the body, so a first-time
+    // assessment sees information supplied in a comment (not only the body).
+    // list_comments is skipped when the provider reports no comments.
+    const thread = comments ?? (await _fetchThread(config, event, adapter));
+    // Taken before any action runs: a comment the action itself posts is not consumed input.
+    const consumedComment = consumedCommentMarker(thread);
+    const assessableEvent = thread.length > 0 ? foldCommentsIntoEvent(event, thread) : event;
+
     // Stage 1: Enrich
-    const enrichedEvent = await enrich(config, event, adapter);
+    const enrichedForAssess = await enrich(config, assessableEvent, adapter);
+    // The queued record keeps the unfolded body; a later re-assessment folds the live thread once.
+    const enrichedEvent = thread.length > 0 ? { ...enrichedForAssess, body: event.body } : enrichedForAssess;
+    const assessInput = enrichedForAssess;
 
     // Stage 1.5: Pre-filter (tier-1 cheap noise check, optional)
     // Failures inside preFilter() degrade to pass-through — no extra handling needed here.
     let assessment;
     if (config.pre_filter?.enabled) {
-      const pfResult = await preFilter(config, enrichedEvent);
+      const pfResult = await preFilter(config, assessInput);
       if (pfResult.noise === true) {
         console.log(`[pipeline] pre-filter: noise detected — skipping main assessor (event=${eventId})`);
         assessment = noiseAssessment(enrichedEvent, pfResult);
@@ -382,7 +429,7 @@ export async function processEvent(config, event, adapter) {
 
     // Stage 2: Assess (skipped when pre-filter already produced an assessment)
     if (!assessment) {
-      assessment = await assess(config, enrichedEvent);
+      assessment = await assess(config, assessInput);
     }
 
     // Stage 2.5: Run hooks (fire-and-forget; failures are warnings, never fatal)
@@ -426,7 +473,13 @@ export async function processEvent(config, event, adapter) {
       }
 
       try {
-        await enqueue(config, { event: enrichedEvent, assessment, queue_reason });
+        await enqueue(config, {
+          event: enrichedEvent,
+          assessment,
+          queue_reason,
+          reassessed_from: reassessedFrom,
+          consumed_comment: consumedComment,
+        });
       } catch (queueErr) {
         // Queue write failure is non-fatal; log and continue so the event is
         // still reflected in the returned result.
@@ -469,7 +522,14 @@ export async function processEvent(config, event, adapter) {
       }
 
       try {
-        await enqueue(config, { event: enrichedEvent, assessment, queue_reason: deferredQueueReason, dispatch_results });
+        await enqueue(config, {
+          event: enrichedEvent,
+          assessment,
+          queue_reason: deferredQueueReason,
+          dispatch_results,
+          reassessed_from: reassessedFrom,
+          consumed_comment: consumedComment,
+        });
       } catch (queueErr) {
         console.warn(`[pipeline] enqueue failed for event ${eventId}: ${queueErr.message}`);
       }
@@ -492,6 +552,26 @@ export async function processEvent(config, event, adapter) {
       await _applyLabels(config, event, assessment, adapter, 'dispatched');
     } catch (labelErr) {
       console.warn(`[pipeline] label_item failed for event ${eventId}: ${labelErr.message}`);
+    }
+
+    // A re-assessment that executes at once leaves no queue entry, and an action
+    // like an approve posts no comment, so nothing would show the thread was
+    // consumed and every later updated poll would re-run it. Record a resolved
+    // entry carrying the marker and the link; it becomes the newest for the event.
+    if (reassessedFrom) {
+      try {
+        await enqueue(config, {
+          event: enrichedEvent,
+          assessment,
+          queue_reason: null,
+          reassessed_from: reassessedFrom,
+          consumed_comment: consumedComment,
+          resolved_status: 'dispatched',
+          resolved_action: actions_taken.join(','),
+        });
+      } catch (queueErr) {
+        console.warn(`[pipeline] could not record dispatched re-assessment for event ${eventId}: ${queueErr.message}`);
+      }
     }
 
     return {
@@ -528,6 +608,27 @@ export async function processEvent(config, event, adapter) {
 // ---------------------------------------------------------------------------
 
 /**
+ * True when `item` is the newest queue entry for `event`, is a resolved
+ * (approved/overridden) needs_changes item, and the polled event was updated
+ * after the item was resolved.
+ *
+ * @param {object|undefined} item
+ * @param {object} event
+ * @returns {boolean}
+ */
+function _isReplyCheckableTerminal(item, event) {
+  if (!item || !['approved', 'overridden', 'dispatched'].includes(item.status)) {
+    return false;
+  }
+  if (!isAwaitingInfoVerdict(item.assessment)) {
+    return false;
+  }
+  const updatedAt = Date.parse(event.metadata?.updated_at ?? '');
+  const resolvedAt = Date.parse(item.resolved_at ?? '');
+  return Number.isFinite(updatedAt) && Number.isFinite(resolvedAt) && updatedAt > resolvedAt;
+}
+
+/**
  * Run all events through the full pipeline.
  *
  * Processes each event independently — one bad event never halts the run.
@@ -544,30 +645,54 @@ export async function runPipeline(config, events, adapter) {
   const queued = [];
   const errors = [];
 
-  // Build a set of event IDs to skip on this poll cycle:
+  // Build a set of event IDs to skip on this poll cycle. Every decision is made from the
+  // NEWEST queue entry for the event only (latestByEvent), so an older entry can never
+  // shadow a newer one (e.g. a human rejecting a fresh verdict re-opens the event):
   //   - 'pending': awaiting human review; don't re-assess.
   //   - 'approved': action already executed (or queued for execution); don't re-queue.
-  // Rejected and overridden items ARE re-assessed — the human explicitly declined,
-  // so a re-opened or updated issue should be triaged fresh.
+  //   - 'dispatched' records (a re-assessment that already executed): always skipped.
+  //   - overridden needs_changes items: skipped too. Of the skipped resolved items, only
+  //     those whose verdict is awaiting-info (approved, overridden or dispatched) are
+  //     reply-checked below, instead of being re-assessed on every poll.
+  // A newest entry that is rejected, superseded, or overridden but not needs_changes
+  // means the event IS re-assessed — the human explicitly declined, so a re-opened or
+  // updated issue should be triaged fresh.
   //
-  // lr-910ca2: 'pending' items with queue_reason 'awaiting_info' are the one
-  // exception — they are NOT added to skipEventIds. Blanket-skipping them
-  // was exactly the bug this task fixes (a clarifying-question reply never
-  // got looked at again). Instead they are scanned separately, below, for a
-  // qualifying reply — scoped to only awaiting_info items so this does not
-  // grow the per-poll adapter.list_comments call volume to the full
-  // open-issue set (rate-limit sensitive; see lr-b3a052).
+  // lr-910ca2: 'pending' items with queue_reason 'awaiting_info' are skipped like
+  // any pending item, but a skip alone was exactly the bug this task fixes (a
+  // clarifying-question reply never got looked at again). They are also scanned
+  // separately, below, for a qualifying reply — scoped to only awaiting_info
+  // items so this does not grow the per-poll adapter.list_comments call volume
+  // to the full open-issue set (rate-limit sensitive; see lr-b3a052).
+  //
+  // lr-fd56bc: a resolved (approved/overridden) item that parked a clarifying
+  // question is also skipped here and reply-checked below, only when this
+  // poll shows its event updated after it was resolved. latestByEvent keeps the
+  // newest queue entry per event so an event that already has a fresh entry
+  // (or was re-queued) is never reply-checked against its older, terminal one.
   const skipEventIds = new Set();
   const awaitingInfoItems = [];
+  const latestByEvent = new Map();
   try {
     const existing = await readAll(config);
     for (const item of existing) {
-      if (item.status !== 'pending' && item.status !== 'approved') {
+      if (item.event?.id) {
+        latestByEvent.set(item.event.id, item);
+      }
+    }
+    for (const item of latestByEvent.values()) {
+      // 'dispatched' records a re-assessment that already executed; the event stays skipped.
+      const parkedResolved =
+        item.status === 'dispatched' || (item.status === 'overridden' && isAwaitingInfoVerdict(item.assessment));
+      if (item.status !== 'pending' && item.status !== 'approved' && !parkedResolved) {
         continue;
       }
       if (item.status === 'pending' && item.queue_reason === 'awaiting_info') {
         if (item.event?.id) {
           awaitingInfoItems.push(item);
+          // Still pending, so the plain path must not re-assess it even when no reply
+          // qualifies this cycle; its event can be re-listed (updated_at bumps).
+          skipEventIds.add(item.event.id);
         }
         continue;
       }
@@ -611,14 +736,7 @@ export async function runPipeline(config, events, adapter) {
     }
   }
 
-  for (const event of events) {
-    if (skipEventIds.has(event.id)) {
-      continue; // already pending or approved; skip re-assessment
-    }
-
-    // processEvent never throws — safe to await in a loop.
-    const result = await processEvent(config, event, adapter);
-
+  const record = (result) => {
     if (result.status === 'dispatched') {
       dispatched.push(result);
     } else if (result.status === 'queued') {
@@ -627,6 +745,37 @@ export async function runPipeline(config, events, adapter) {
       // status === 'error'
       errors.push(result);
     }
+  };
+
+  // Terminal reply-check (lr-fd56bc): only events this poll shows as updated
+  // after their resolved needs_changes item was resolved are looked at, so idle
+  // items add no API volume. The terminal entry is never mutated; a qualifying
+  // reply enqueues a fresh verdict that records the old item id.
+  if (typeof adapter.list_comments === 'function') {
+    for (const event of events) {
+      const latest = latestByEvent.get(event.id);
+      if (!_isReplyCheckableTerminal(latest, event)) {
+        continue;
+      }
+      try {
+        const comments = await adapter.list_comments(config, event);
+        if (qualifyingReplyFrom(comments, latest) === null) {
+          continue;
+        }
+        record(await processEvent(config, event, adapter, { comments, reassessedFrom: latest.id }));
+      } catch (err) {
+        console.warn(`[pipeline] terminal reply-check failed for item ${latest.id}: ${err.message}`);
+      }
+    }
+  }
+
+  for (const event of events) {
+    if (skipEventIds.has(event.id)) {
+      continue; // already pending or approved; skip re-assessment
+    }
+
+    // processEvent never throws — safe to await in a loop.
+    record(await processEvent(config, event, adapter));
   }
 
   return { dispatched, queued, errors };
