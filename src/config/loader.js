@@ -107,6 +107,12 @@ function defaults() {
     runner_url: null,              // CLAGENTIC_TRIAGE_RUNNER_URL — base URL for openai-compatible / clagentic-router
     runner_api_key_env: null,      // name of the env var holding the API key (never the key itself)
     confidence_threshold: 0.7,
+    // Fallback comment body for an accepted issue that is dispatched without a
+    // respond body (see the pairing guard in src/assessor.js). null or ''
+    // disables the fallback. CLAGENTIC_TRIAGE_ACKNOWLEDGMENT_BODY overrides it.
+    acknowledgment_body:
+      'Thanks for the report. This has been accepted and is now tracked. ' +
+      'Progress will be posted on this thread.',
     auto_approve: [],
     allow_auto_pr_approval: false,  // RT-002: explicit opt-in required before approve class works
     allow_overprivileged_token: false,  // explicit acknowledgement that a broad-scope PAT is intentional
@@ -424,6 +430,10 @@ function configFromEnv(env) {
       );
     }
     out.confidence_threshold = parsed;
+  }
+
+  if (env.CLAGENTIC_TRIAGE_ACKNOWLEDGMENT_BODY !== undefined) {
+    out.acknowledgment_body = env.CLAGENTIC_TRIAGE_ACKNOWLEDGMENT_BODY;
   }
 
   if (env.CLAGENTIC_TRIAGE_PRE_FILTER_ENABLED !== undefined) {

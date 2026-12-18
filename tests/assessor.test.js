@@ -542,6 +542,87 @@ describe('assess() — multi-action verdicts (classes[])', () => {
 });
 
 // ---------------------------------------------------------------------------
+// assess() — accept + dispatch pairing guard
+// ---------------------------------------------------------------------------
+
+describe('assess() — accept + dispatch pairing guard', () => {
+  const ACK = 'Accepted and tracked.';
+  const rows = [
+    {
+      name: 'AC1: adds respond with the configured acknowledgment when the model gave no body',
+      verdict: 'accept', classes: ['dispatch'], body: null, type: 'issue', cfgAck: ACK,
+      wantClasses: ['respond', 'dispatch'], wantBody: ACK, wantNote: true,
+    },
+    {
+      name: 'AC2: adds respond and keeps the model body',
+      verdict: 'accept', classes: ['dispatch'], body: 'Model text.', type: 'issue', cfgAck: ACK,
+      wantClasses: ['respond', 'dispatch'], wantBody: 'Model text.', wantNote: true,
+    },
+    {
+      name: 'AC3: leaves respond + dispatch unchanged',
+      verdict: 'accept', classes: ['respond', 'dispatch'], body: 'Hi.', type: 'issue', cfgAck: ACK,
+      wantClasses: ['respond', 'dispatch'], wantBody: 'Hi.', wantNote: false,
+    },
+    {
+      name: 'AC4: does not fire for needs_changes + respond',
+      verdict: 'needs_changes', classes: ['respond'], body: 'Q?', type: 'issue', cfgAck: ACK,
+      wantClasses: ['respond'], wantBody: 'Q?', wantNote: false,
+    },
+    {
+      name: 'AC4: does not fire for a PR accept + approve',
+      verdict: 'accept', classes: ['approve'], body: null, type: 'pr', cfgAck: ACK,
+      wantClasses: ['approve'], wantBody: null, wantNote: false,
+    },
+    {
+      name: 'AC4: does not fire for a reject verdict with dispatch',
+      verdict: 'reject', classes: ['dispatch'], body: null, type: 'issue', cfgAck: ACK,
+      wantClasses: ['dispatch'], wantBody: null, wantNote: false,
+    },
+    {
+      name: 'AC5: empty acknowledgment_body and no model body leaves classes unchanged',
+      verdict: 'accept', classes: ['dispatch'], body: null, type: 'issue', cfgAck: '',
+      wantClasses: ['dispatch'], wantBody: null, wantNote: false,
+    },
+    {
+      name: 'AC5: null acknowledgment_body still pairs when the model gave a body',
+      verdict: 'accept', classes: ['dispatch'], body: 'Model text.', type: 'issue', cfgAck: null,
+      wantClasses: ['respond', 'dispatch'], wantBody: 'Model text.', wantNote: true,
+    },
+  ];
+
+  for (const row of rows) {
+    it(row.name, async () => {
+      const payload = validLlmPayload({
+        verdict: row.verdict,
+        suggested_action: { classes: row.classes, body: row.body, dispatch_target: 'backend', labels: [] },
+      });
+      _setSpawnFn(makeSpawn({ stdout: cliEnvelope(payload), code: 0 }));
+
+      const result = await assess(
+        makeConfig({ acknowledgment_body: row.cfgAck }),
+        makeEvent({ type: row.type }),
+      );
+
+      assert.deepEqual(result.suggested_action.classes, row.wantClasses);
+      assert.equal(result.suggested_action.body, row.wantBody);
+      assert.equal(result.reasoning.includes('pairing guard'), row.wantNote);
+    });
+  }
+
+  it('AC6: the prompt pairs respond with dispatch on first acceptance and no longer offers them as alternatives', async () => {
+    const capturedPrompt = [];
+    const payload = validLlmPayload();
+    _setSpawnFn(makePromptCapturingSpawn(capturedPrompt, { stdout: cliEnvelope(payload), code: 0 }));
+
+    await assess(makeConfig(), makeEvent({ type: 'issue' }));
+
+    const prompt = capturedPrompt[0] ?? '';
+    assert.ok(prompt.includes("pairs 'respond' with 'dispatch'"), 'prompt must state the pairing');
+    assert.ok(!prompt.includes("or 'respond' if a comment is warranted"), 'old alternative framing must be gone');
+  });
+});
+
+// ---------------------------------------------------------------------------
 // Model / runner selection
 // ---------------------------------------------------------------------------
 

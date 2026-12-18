@@ -158,6 +158,17 @@ Default: `0.7`. Verdicts with confidence below this value are always routed to
 the HITL pending queue, regardless of `auto_approve` configuration. This gate
 cannot be bypassed by `auto_approve`.
 
+### `acknowledgment_body`
+
+Env: `CLAGENTIC_TRIAGE_ACKNOWLEDGMENT_BODY`. Default: a short generic
+acknowledgment ("Thanks for the report. This has been accepted and is now
+tracked. Progress will be posted on this thread."). When the assessor accepts
+an issue and names `dispatch` without `respond`, the pairing guard adds
+`respond`; this text is the comment body unless the model supplied its own.
+Set to `null` or an empty string to disable the fallback, in which case an
+accept + `dispatch` verdict with no model body is left unchanged. See
+`docs/ACTION_CLASSES.md`.
+
 ### `auto_approve`
 
 List of action classes that execute immediately without human review:
@@ -534,6 +545,7 @@ posting a second warning.
 | `CLAGENTIC_TRIAGE_STATUS_HOOK_PORT` | `status_hooks.port` | integer |
 | `CLAGENTIC_TRIAGE_RELEASE_COMMENT_TEMPLATE` | `release_notify.comment_template` | |
 | `CLAGENTIC_TRIAGE_CONFIDENCE_THRESHOLD` | `confidence_threshold` | float 0–1 |
+| `CLAGENTIC_TRIAGE_ACKNOWLEDGMENT_BODY` | `acknowledgment_body` | string; empty disables |
 | `CLAGENTIC_TRIAGE_LABEL_AUTO_APPROVE` | `label_auto_approve` | comma-separated axis names |
 | `CLAGENTIC_TRIAGE_STALE_ENABLED` | `stale.enabled` | `"true"`/`"false"` |
 | `CLAGENTIC_TRIAGE_STALE_NEEDS_INFO_DAYS` | `stale.needs_info_days` | integer |

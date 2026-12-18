@@ -10,8 +10,10 @@ re-route guard cannot drift from this table.
 ## Recurring confusion this doc exists to prevent
 
 `approve` is a PR-only action class. For an **accepted issue**, the correct
-class is `dispatch` (route it to a backend task system) or `respond` (post a
-comment) — never `approve`. This has recurred both in human operator usage
+class is `dispatch` (route it to a backend task system), paired on first
+acceptance with `respond` (acknowledge the reporter) — never `approve`.
+`respond` on its own is for replies that are not an acceptance (questions for
+the reporter, redirects, informational replies). This has recurred both in human operator usage
 and in LLM-suggested actions (see lr-4717, lr-757a69); the assessor prompt
 constrains the model, and the execution boundary (`clagentic-triage approve`/
 `override`) rejects the mismatch before it reaches the adapter.
@@ -31,7 +33,9 @@ constrains the model, and the execution boundary (`clagentic-triage approve`/
 
 A single verdict may name more than one class (`suggested_action.classes` is
 an array — see `docs/ARCHITECTURE.md`'s Assessment schema) so, for example,
-an issue can be `respond`ed to and `dispatch`ed in one atomic step. Every
+an issue can be `respond`ed to and `dispatch`ed in one atomic step. A first
+acceptance of an issue is exactly this case: `respond` acknowledges the
+reporter and `dispatch` creates the task. Every
 class named in a multi-action verdict must independently be valid for the
 event's type — a verdict that names `approve` for an issue is invalid
 regardless of what else is in the list.
@@ -52,3 +56,10 @@ regardless of what else is in the list.
    with every class filtered to the ones actually valid for that type, so the
    item is never silently stuck un-approvable in the queue. See
    `docs/DESIGN-DECISIONS.md` DD-017.
+4. **Acceptance pairing guard** (`src/assessor.js`'s `assess()`, after the
+   re-route guard) — when the event is an issue, the verdict is `accept` and
+   the classes contain `dispatch` but not `respond`, `respond` is added and the
+   change is noted in `reasoning`. The body is the model's
+   `suggested_action.body` when non-empty, otherwise `acknowledgment_body` from
+   config (see `docs/CONFIG.md`). With both empty, the classes are left
+   unchanged.
