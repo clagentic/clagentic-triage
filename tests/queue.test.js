@@ -465,6 +465,62 @@ describe('readAll record validation', () => {
 });
 
 // ---------------------------------------------------------------------------
+// Rewrites carry corrupt lines through byte-for-byte
+// ---------------------------------------------------------------------------
+
+describe('rewrites keep skipped lines', () => {
+  const TRUNCATED = '{"id":"trunc-1","event":{"repo":"example/re';
+  const INVALID = JSON.stringify({ id: 'inv-1', queued_at: 'x', event: { repo: 'example/repo' }, assessment: { verdict: 'spam', confidence: 9 } });
+
+  function record(id) {
+    return {
+      id, queued_at: '2026-01-01T00:00:00.000Z', queue_reason: 'awaiting_approval',
+      event: makeEvent(id), assessment: makeAssessment(), status: 'pending',
+      resolved_at: null, resolved_action: null, dispatch_results: null,
+    };
+  }
+
+  async function seed() {
+    const config = makeConfig(tmpQueuePath());
+    await mkdir(dirname(config.pending_queue), { recursive: true });
+    const a = record('rec-a');
+    const b = record('rec-b');
+    await writeFile(
+      config.pending_queue,
+      [JSON.stringify(a), TRUNCATED, INVALID, JSON.stringify(b)].join('\n') + '\n',
+      'utf8',
+    );
+    return config;
+  }
+
+  const rows = [
+    ['AC1 resolveItem', (c) => resolveItem(c, 'rec-a', { action: 'approved' }), 0],
+    ['AC2 markItem', (c) => markItem(c, 'rec-b', { labels_applied_at: '2026-02-02T00:00:00.000Z' }), 3],
+  ];
+
+  for (const [name, run, changedAt] of rows) {
+    test(`${name}: both skipped lines survive byte-for-byte in original order`, async () => {
+      const config = await seed();
+      const updated = await run(config);
+      const lines = (await readFile(config.pending_queue, 'utf8')).split('\n');
+      assert.equal(lines.length, 5);
+      assert.equal(lines[4], '');
+      assert.equal(lines[1], TRUNCATED);
+      assert.equal(lines[2], INVALID);
+      assert.deepEqual(JSON.parse(lines[changedAt]), updated);
+    });
+  }
+
+  test('AC3: readAll and listItems return only the valid records and still warn', async (t) => {
+    const config = await seed();
+    const warn = t.mock.method(console, 'warn', () => {});
+    assert.deepEqual((await readAll(config)).map((i) => i.id), ['rec-a', 'rec-b']);
+    assert.deepEqual((await listItems(config)).map((i) => i.id), ['rec-a', 'rec-b']);
+    assert.equal(warn.mock.callCount(), 4);
+  });
+});
+
+// ---------------------------------------------------------------------------
 // getLifecycleState (T7, lr-f0f2) — derives state from live labels, not a
 // parallel store.
 // ---------------------------------------------------------------------------

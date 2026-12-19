@@ -6,7 +6,9 @@
  *
  * Resolutions rewrite the full file — this is a local CLI tool where queue
  * sizes are small; the simplicity of full-rewrite beats the complexity of
- * random-access updates.
+ * random-access updates. A rewrite carries every unparseable or invalid line
+ * through byte-for-byte in its original position; only valid records are
+ * re-serialised.
  *
  * Locking contract (single host, several processes: the watch service and CLI
  * commands share one queue file):
@@ -148,38 +150,54 @@ function _validate_record(record) {
  * @returns {Promise<object[]>}
  */
 async function readLines(filePath) {
+  const entries = await readEntries(filePath);
+  return entries.filter((e) => e.record !== null).map((e) => e.record);
+}
+
+/**
+ * Read every non-blank line in file order. A valid line is `{ raw, record }`;
+ * a line that is unparseable or fails _validate_record is `{ raw, record: null }`
+ * (warned about here). Rewrites carry the raw text of skipped lines through so a
+ * corrupt line is never silently deleted.
+ *
+ * @param {string} filePath
+ * @returns {Promise<{raw: string, record: object|null}[]>}
+ */
+async function readEntries(filePath) {
   if (!existsSync(filePath)) {
     return [];
   }
-  const raw = await readFile(filePath, 'utf8');
-  const lines = raw.split('\n').filter((l) => l.trim().length > 0);
-  const records = [];
+  const text = await readFile(filePath, 'utf8');
+  const lines = text.split('\n').filter((l) => l.trim().length > 0);
+  const entries = [];
   for (const line of lines) {
     let parsed;
     try {
       parsed = JSON.parse(line);
     } catch {
       console.warn('[queue] skipping unparseable JSONL line:', line.slice(0, 120));
+      entries.push({ raw: line, record: null });
       continue;
     }
-    if (_validate_record(parsed)) {
-      records.push(parsed);
-    }
+    entries.push({ raw: line, record: _validate_record(parsed) ? parsed : null });
   }
-  return records;
+  return entries;
 }
 
 /**
- * Write an array of items back to the JSONL file as one item per line.
+ * Write entries back to the JSONL file, one per line, in order: valid records
+ * re-serialised, skipped lines as their original raw text.
  * Creates parent directories if they do not exist.
  *
  * @param {string} filePath
- * @param {object[]} items
+ * @param {{raw: string, record: object|null}[]} entries
  * @returns {Promise<void>}
  */
-async function writeLines(filePath, items) {
+async function writeEntries(filePath, entries) {
   await mkdir(dirname(filePath), { recursive: true });
-  const content = items.map((item) => JSON.stringify(item)).join('\n') + (items.length > 0 ? '\n' : '');
+  const content = entries
+    .map((e) => (e.record === null ? e.raw : JSON.stringify(e.record)))
+    .join('\n') + (entries.length > 0 ? '\n' : '');
   const tmpPath = `${filePath}.${process.pid}.${randomBytes(4).toString('hex')}.tmp`;
   try {
     await writeFile(tmpPath, content, 'utf8');
@@ -416,14 +434,14 @@ export async function listItems(config, { status = ['pending'] } = {}) {
 export async function resolveItem(config, id, { action, resolved_action_class = null, dispatch_results = null }) {
   const filePath = queuePath(config);
   return withQueueLock(filePath, async () => {
-    const items = await readLines(filePath);
+    const entries = await readEntries(filePath);
 
-    const index = items.findIndex((item) => item.id === id);
+    const index = entries.findIndex((e) => e.record !== null && e.record.id === id);
     if (index === -1) {
       throw new QueueError(`Queue item not found: ${id}`, 'not_found');
     }
 
-    const item = items[index];
+    const item = entries[index].record;
     if (item.status !== 'pending') {
       throw new QueueError(
         `Queue item ${id} is already resolved (status: ${item.status})`,
@@ -439,8 +457,8 @@ export async function resolveItem(config, id, { action, resolved_action_class = 
       dispatch_results,
     };
 
-    items[index] = updated;
-    await writeLines(filePath, items);
+    entries[index] = { raw: '', record: updated };
+    await writeEntries(filePath, entries);
 
     return updated;
   }, config);
@@ -469,16 +487,16 @@ export async function markItem(config, id, fields) {
 
   const filePath = queuePath(config);
   return withQueueLock(filePath, async () => {
-    const items = await readLines(filePath);
+    const entries = await readEntries(filePath);
 
-    const index = items.findIndex((item) => item.id === id);
+    const index = entries.findIndex((e) => e.record !== null && e.record.id === id);
     if (index === -1) {
       throw new QueueError(`Queue item not found: ${id}`, 'not_found');
     }
 
-    const updated = { ...items[index], ...fields };
-    items[index] = updated;
-    await writeLines(filePath, items);
+    const updated = { ...entries[index].record, ...fields };
+    entries[index] = { raw: '', record: updated };
+    await writeEntries(filePath, entries);
 
     return updated;
   }, config);
