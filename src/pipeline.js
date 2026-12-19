@@ -404,6 +404,11 @@ export async function _fetchThread(config, event, adapter) {
  *
  * Never throws — all errors are captured as PipelineResult with status='error'.
  *
+ * An immediately executed verdict writes an 'executing' queue record first and
+ * completes it afterwards. 'executing' means the intent was recorded before the
+ * action; the action may or may not have run. A crash between the intent write
+ * and the action leaves the event skipped (at-most-once: the action is never repeated).
+ *
  * @param {object} config
  * @param {object} event    - Normalized Event from adapter
  * @param {object} adapter  - Source adapter
@@ -725,8 +730,11 @@ export async function runPipeline(config, events, adapter) {
       }
     }
     for (const item of latestByEvent.values()) {
-      // 'dispatched' records an execution that completed; 'executing' one whose action
-      // started (a failed completion leaves it newest): the event stays skipped either way.
+      // 'dispatched' records an execution that completed. 'executing' means only that the
+      // intent was recorded before the action; the action may or may not have run (a failed
+      // completion write or a crash between the intent write and the action leaves it newest).
+      // By design the event stays skipped, so the action is at-most-once and never repeated;
+      // an awaiting-info verdict can still be reply-checked.
       // 'failed' is not skipped, so the event is re-assessed like a rejected one.
       const parkedResolved =
         item.status === 'dispatched' || item.status === 'executing'

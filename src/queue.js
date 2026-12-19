@@ -358,8 +358,8 @@ async function withQueueLock(filePath, fn, config = {}) {
  * @param {{id: number|null, created_at: string|null}|null} [opts.consumed_comment] - Last comment the
  *   assessment saw; a reply must be newer to qualify again. Omitted from the record when null.
  * @param {string|null} [opts.resolved_status] - Append the record already resolved with this status
- *   (e.g. 'executing': the intent written before an immediate action runs, completed by
- *   completeItem afterwards). Null (default) appends 'pending'.
+ *   (e.g. 'executing': the intent recorded before an immediate action; the action may or
+ *   may not have run, and completeItem completes the record afterwards). Null (default) appends 'pending'.
  * @param {string|null} [opts.resolved_action] - Action classes executed, for a resolved record.
  * @param {string|null} [opts.labels_applied_at] - ISO time the assessed labels were applied at
  *   enqueue. Omitted from the record when null.
@@ -464,7 +464,11 @@ export async function resolveItem(config, id, { action, resolved_action_class = 
   }, config);
 }
 
-/** Statuses an 'executing' intent record may be completed to. */
+/**
+ * Statuses an 'executing' intent record may be completed to. 'executing' itself
+ * means the intent was recorded before the action; the action may or may not
+ * have run, and a record left 'executing' keeps the event skipped (at-most-once).
+ */
 const COMPLETION_STATUSES = ['dispatched', 'pending', 'failed'];
 
 /**
