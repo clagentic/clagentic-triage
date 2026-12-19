@@ -1095,3 +1095,41 @@ association/bot config:**
   per `synchronize` event because the queue has no upsert-by-event-id semantics) — noted as a
   related but separately-scoped issue in lr-af2104; not fixed here to keep this change to the
   actual security/noise boundary (the login/bot filter gap).
+
+---
+
+## DD-018: A successful dispatch applies `status/accepted`, through one shared single-status primitive (lr-d7c1b7)
+
+**Decision:** Status is pipeline-derived, never LLM-suggested (DD-012 stands: the assessor prompt
+is unchanged). An issue whose `dispatch` action class actually dispatches gets `status/accepted`
+deterministically, on every path that runs dispatchers: the `processEvent` auto path, `approve`,
+and `override --action dispatch`.
+
+**Definition of success:** the `dispatch` class ran and at least one `dispatch_results` entry has
+`result.id` — the same test that decides whether `recordTask` indexes a task. The verdict string
+is not checked: a dispatch into the task system is the acceptance. Every dispatcher erroring,
+returning no id, or no dispatcher being configured applies nothing.
+
+**Mechanism:** `src/status_transition.js` holds the one primitive, `applyStatus(config, adapter,
+event, value, { noRegress })`: apply a status value through `enforceSingleStatus` (any other
+`status/*` label is removed first), idempotent, and a no-op when the item already carries one of
+the `noRegress` values. It uses the adapter interface only (`get_item_labels`, `label_item`,
+`unlabel_item`). The two earlier copies of this logic — `lifecycle.js`'s `_applyStatusLabel`
+(plus the no-regress guard of `_applyLinkedIssueStatus`) and `pipeline.js`'s
+`_applyNeedsInfoLabel` — now call it, with no behaviour change. It lives in neither `labels.js`
+(which stays adapter-agnostic, DD-012) nor `pipeline.js` importing `lifecycle.js` (which imports
+`adapters/github.js` internals; core never imports adapter internals).
+
+**Accepted step:** independent of `config.auto_label` (it is a lifecycle fact, like needs-info,
+not an intake suggestion). The value is the named constant `ACCEPTED_STATUS_VALUE`. Its no-regress
+list is `in-progress`, `in-review`, `awaiting-release`, `released`; `needs-info` and `blocked` are
+replaced by `accepted`. When the configured `labels.status_values` lacks `accepted`, the step
+skips with one warning and never throws.
+
+**Failure isolation:** a label failure only warns. It never changes the dispatch result, the
+queue record (the intent-then-commit flow is untouched; on the auto path the label runs after the
+record is complete) or the CLI resolution.
+
+**What this does NOT change:** `needs-triage` on first queue, backfilling `accepted` onto issues
+dispatched before this change (`src/backfill.js` still never touches `status/*`), and what
+`dispatch()` or any dispatcher does.

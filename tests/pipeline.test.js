@@ -1553,3 +1553,116 @@ describe('runPipeline — post-acceptance backfill', () => {
     });
   }
 });
+
+// ---------------------------------------------------------------------------
+// processEvent — a successful dispatch applies status/accepted
+//
+// Real processEvent, queue and dispatch(), local model stub, stub adapter. The
+// dispatchers are the fixture modules: one returns a task id, one throws.
+// ---------------------------------------------------------------------------
+
+import { fileURLToPath as _fileURLToPath } from 'node:url';
+
+const TRACKER_PATH = _fileURLToPath(new URL('./fixtures/fake-dispatcher.js', import.meta.url));
+const THROWING_PATH = _fileURLToPath(new URL('./fixtures/throwing-dispatcher.js', import.meta.url));
+const DISPATCH_ONLY_VERDICT = {
+  ...DISPATCH_VERDICT,
+  suggested_action: { classes: ['dispatch'], body: null, dispatch_target: null, labels: [] },
+};
+const TRACKER = [{ name: 'fake-tracker', module: TRACKER_PATH }];
+
+const ACCEPTED_ROWS = [
+  {
+    name: 'a dispatcher returning a task id applies status/accepted with auto_label false (AC1)',
+    dispatchers: TRACKER, label: ['label_item', ['status/accepted']],
+  },
+  {
+    name: 'a prior status/needs-info is removed before status/accepted is applied (AC2)',
+    dispatchers: TRACKER, current: ['status/needs-info', 'kind/bug'],
+    unlabel: 'status/needs-info', label: ['label_item', ['status/accepted']],
+  },
+  {
+    name: 'a configured status namespace is honoured',
+    dispatchers: TRACKER, config: { labels: { status_namespace: 'state' } },
+    label: ['label_item', ['state/accepted']],
+  },
+  {
+    name: 'an issue already carrying status/accepted is left alone',
+    dispatchers: TRACKER, current: ['status/accepted'],
+  },
+  {
+    name: 'every dispatcher erroring applies no status (AC3)',
+    dispatchers: [{ name: 'boom', module: THROWING_PATH }],
+  },
+  {
+    name: 'no dispatcher configured applies no status (AC3)',
+    dispatchers: [],
+  },
+  ...['in-progress', 'in-review', 'awaiting-release', 'released'].map((later) => ({
+    name: `an issue carrying status/${later} keeps it (AC4)`,
+    dispatchers: TRACKER, current: [`status/${later}`],
+  })),
+  {
+    name: 'a vocabulary without accepted skips with one warning (AC5)',
+    dispatchers: TRACKER, config: { labels: { status_values: ['needs-info'] } },
+    warn: /"accepted" is not in labels\.status_values/,
+  },
+  {
+    name: 'label calls that throw only warn and leave the dispatch result and queue record intact (AC5)',
+    dispatchers: TRACKER, labelError: true, label: null, warn: /accepted status not applied.*boom/,
+  },
+];
+
+describe('processEvent — a successful dispatch applies status/accepted', () => {
+  for (const row of ACCEPTED_ROWS) {
+    it(row.name, async () => {
+      const stub = await startLlmStub(DISPATCH_ONLY_VERDICT);
+      const queue = _tmpQueuePath();
+      const config = makeConfig({
+        auto_approve: ['dispatch'],
+        pending_queue: queue,
+        task_index: `${queue}.tasks`,
+        runner: 'openai-compatible',
+        runner_url: stub.url,
+        model: 'm',
+        github_token: () => null,
+        dispatchers: row.dispatchers,
+        ...row.config,
+      });
+      const calls = [];
+      const adapter = makeAdapter({
+        get_item_labels: async () => row.current ?? [],
+        unlabel_item: async (_c, _e, label) => { calls.push(['unlabel_item', label]); },
+        label_item: async (_c, _e, labels) => {
+          if (row.labelError) throw new Error('boom');
+          calls.push(['label_item', labels]);
+        },
+      });
+
+      const warns = [];
+      const origWarn = console.warn;
+      console.warn = (s) => { warns.push(String(s)); };
+      let result;
+      try {
+        result = await processEvent(config, makeEvent(), adapter, { comments: [REPORTER] });
+      } finally {
+        console.warn = origWarn;
+        await stub.close();
+      }
+
+      const expected = [];
+      if (row.unlabel) expected.push(['unlabel_item', row.unlabel]);
+      if (row.label) expected.push(row.label);
+      assert.deepEqual(calls, expected);
+      if (row.warn) assert.equal(warns.filter((w) => row.warn.test(w)).length, 1, warns.join('\n'));
+      else assert.equal(warns.some((w) => /\[status\]/.test(w)), false, warns.join('\n'));
+
+      assert.equal(result.status, 'queued');
+      assert.equal(result.queue_reason, 'dispatch');
+      const [record] = await _readAll(config);
+      assert.equal(record.status, 'pending');
+      assert.equal(record.queue_reason, 'dispatch');
+      assert.equal(record.dispatch_results.length, row.dispatchers.length);
+    });
+  }
+});

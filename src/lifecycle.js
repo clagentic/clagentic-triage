@@ -27,7 +27,7 @@
  * applies `awaiting-release`. See docs/DESIGN-DECISIONS.md (this task's DD entry).
  */
 
-import { enforceSingleStatus } from './labels.js';
+import { applyStatus } from './status_transition.js';
 import { parse_closing_keyword_refs, is_repo_in_watch_scope } from './adapters/github.js';
 
 /**
@@ -50,42 +50,6 @@ const IN_REVIEW_STATUS_VALUE = 'in-review';
 /** The status/* value applied when a release/tag is published. */
 const RELEASED_STATUS_VALUE = 'released';
 
-/**
- * Resolve the namespaced `status/<value>` label string for a given vocabulary value.
- *
- * @param {object} config
- * @param {string} value
- * @returns {string}
- */
-function _statusLabel(config, value) {
-  const namespace = config?.labels?.status_namespace ?? 'status';
-  return `${namespace}/${value}`;
-}
-
-/**
- * Apply a single status/* label to one item via the single-status invariant
- * (enforceSingleStatus): removes any other status/* label currently on the item,
- * then applies the new one. A no-op if the item already carries exactly this label.
- *
- * @param {object} config
- * @param {object} adapter
- * @param {object} event - { repo, number, url } shape (Normalized Event or subset)
- * @param {string} statusLabel - fully-namespaced label, e.g. "status/awaiting-release"
- * @returns {Promise<boolean>} true if a label mutation occurred, false if already applied
- */
-async function _applyStatusLabel(config, adapter, event, statusLabel) {
-  const currentLabels = await adapter.get_item_labels(config, event);
-  if (currentLabels.includes(statusLabel)) {
-    return false;
-  }
-
-  const { toRemove, toApply } = enforceSingleStatus(config, currentLabels, [statusLabel]);
-  for (const label of toRemove) {
-    await adapter.unlabel_item(config, event, label);
-  }
-  await adapter.label_item(config, event, toApply);
-  return true;
-}
 
 // ---------------------------------------------------------------------------
 // Merge transition
@@ -143,13 +107,12 @@ export async function applyMergeTransition(config, adapter, prEvent) {
   }
 
   const { closingIssues } = await adapter.get_pr_closing_issues(config, prEvent);
-  const statusLabel = _statusLabel(config, AWAITING_RELEASE_STATUS_VALUE);
 
   const issues = [];
   for (const closing of closingIssues) {
     const targetRepo = `${closing.owner}/${closing.repo}`;
     const targetEvent = { repo: targetRepo, number: closing.number, url: closing.url };
-    const labeled = await _applyStatusLabel(config, adapter, targetEvent, statusLabel);
+    const labeled = await applyStatus(config, adapter, targetEvent, AWAITING_RELEASE_STATUS_VALUE);
     issues.push({ repo: targetRepo, number: closing.number, labeled });
   }
 
@@ -173,7 +136,7 @@ export async function applyMergeTransition(config, adapter, prEvent) {
  * two transitions is eligible for a given PR's current draft state, so there
  * is no double-apply race between them regardless of ingress path.
  *
- * Idempotent per issue via `_applyStatusLabel` (no-op if the target status is
+ * Idempotent per issue via `applyStatus` (no-op if the target status is
  * already applied), and guarded against regressing an issue that has already
  * advanced past the target status (e.g. a stale poll re-observing an old,
  * already-in-review PR must never revert an issue's status back to
@@ -192,9 +155,6 @@ async function _applyLinkedIssueStatus(config, adapter, prEvent, statusValue, la
     return { applied: false, issues: [] };
   }
 
-  const statusLabel = _statusLabel(config, statusValue);
-  const laterStatuses = new Set(laterValues.map((v) => _statusLabel(config, v)));
-
   const issues = [];
   let anyLabeled = false;
 
@@ -202,13 +162,9 @@ async function _applyLinkedIssueStatus(config, adapter, prEvent, statusValue, la
     const targetRepo = `${closing.owner}/${closing.repo}`;
     const targetEvent = { repo: targetRepo, number: closing.number, url: closing.url };
 
-    const currentLabels = await adapter.get_item_labels(config, targetEvent);
-    if (currentLabels.some((l) => laterStatuses.has(l))) {
-      issues.push({ repo: targetRepo, number: closing.number, labeled: false });
-      continue;
-    }
-
-    const labeled = await _applyStatusLabel(config, adapter, targetEvent, statusLabel);
+    const labeled = await applyStatus(config, adapter, targetEvent, statusValue, {
+      noRegress: laterValues,
+    });
     anyLabeled = anyLabeled || labeled;
     issues.push({ repo: targetRepo, number: closing.number, labeled });
   }
@@ -357,14 +313,13 @@ export async function applyReleaseTransition(config, adapter, releaseEvent) {
     is_repo_in_watch_scope(config, `${ref.owner}/${ref.repo}`),
   );
 
-  const statusLabel = _statusLabel(config, RELEASED_STATUS_VALUE);
   const issues = [];
 
   for (const ref of refs) {
     const targetRepo = `${ref.owner}/${ref.repo}`;
     const targetEvent = { repo: targetRepo, number: ref.number, type: 'issue' };
 
-    const labeled = await _applyStatusLabel(config, adapter, targetEvent, statusLabel);
+    const labeled = await applyStatus(config, adapter, targetEvent, RELEASED_STATUS_VALUE);
     await adapter.close_item_completed(config, targetEvent);
 
     issues.push({ repo: targetRepo, number: ref.number, labeled, closed: true });

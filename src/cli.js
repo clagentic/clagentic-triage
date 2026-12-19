@@ -16,6 +16,7 @@ import { loadEnvFile, EnvFileError } from './env_file.js';
 import { startWebhookServer } from './webhooks/server.js';
 import { startStatusHookServer } from './status_hook.js';
 import { dispatch } from './dispatchers/index.js';
+import { applyAcceptedOnDispatch } from './status_transition.js';
 import { check_token_scopes } from './adapters/github.js';
 import {
   isMergedToDefaultBranch,
@@ -688,6 +689,7 @@ async function cmdApprove(args, flags, deps = {}) {
   }
 
   await applyApprovedLabels(config, item, async () => adapter);
+  await applyAcceptedOnDispatch(config, item.event, async () => adapter, dispatchResults);
 
   const updated = await resolveItem(config, id, { action: 'approved', dispatch_results: dispatchResults });
   out(`Approved and dispatched: ${updated.id} (actions=${actionClasses.join(',') || '(none)'})`);
@@ -734,6 +736,12 @@ async function cmdOverride(args, flags, deps = {}) {
 
   if (item) {
     await applyApprovedLabels(config, item, () => (deps.loadAdapter ?? loadAdapter)(config));
+    await applyAcceptedOnDispatch(
+      config,
+      item.event,
+      () => (deps.loadAdapter ?? loadAdapter)(config),
+      dispatchResults,
+    );
   }
 
   const updated = await resolveItem(config, id, {

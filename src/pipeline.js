@@ -23,13 +23,14 @@ import { recordTask } from './task_index.js';
 import { enforceSingleStatus, resolveVocabulary, isStatusLabel } from './labels.js';
 import {
   resolveQueueReason,
-  needsInfoLabel,
+  NEEDS_INFO_VALUE,
   processAwaitingInfoItems,
   isAwaitingInfoVerdict,
   qualifyingReplyFrom,
   consumedCommentMarker,
   foldCommentsIntoEvent,
 } from './awaiting_info.js';
+import { applyStatus, applyAcceptedOnDispatch } from './status_transition.js';
 
 // ---------------------------------------------------------------------------
 // Single-action execution (T7, lr-f0f2: extracted so classes[] can loop it)
@@ -357,17 +358,7 @@ export async function _applyLabels(config, event, assessment, adapter, resultSta
  * @returns {Promise<void>}
  */
 async function _applyNeedsInfoLabel(config, event, adapter) {
-  const label = needsInfoLabel(config);
-  const currentLabels = await adapter.get_item_labels(config, event);
-  if (currentLabels.includes(label)) {
-    return; // already applied — idempotent
-  }
-
-  const { toRemove, toApply } = enforceSingleStatus(config, currentLabels, [label]);
-  for (const toRemoveLabel of toRemove) {
-    await adapter.unlabel_item(config, event, toRemoveLabel);
-  }
-  await adapter.label_item(config, event, toApply);
+  await applyStatus(config, adapter, event, NEEDS_INFO_VALUE);
 }
 
 // ---------------------------------------------------------------------------
@@ -586,6 +577,11 @@ export async function processEvent(config, event, adapter, { comments = null, re
       } catch (queueErr) {
         console.warn(`[pipeline] could not complete queue record ${intent.id} for event ${eventId}: ${queueErr.message}`);
       }
+
+      // A dispatcher that returned a task id means the issue is accepted. Applied
+      // after the queue record is complete and never throws, so a label failure
+      // cannot change the dispatch result or the record.
+      await applyAcceptedOnDispatch(config, event, () => adapter, dispatch_results);
 
       return {
         event_id: eventId,
