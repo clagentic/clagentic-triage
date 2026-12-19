@@ -1591,6 +1591,11 @@ const ACCEPTED_ROWS = [
     dispatchers: TRACKER, current: ['status/accepted'],
   },
   {
+    name: 'status/accepted beside status/needs-info keeps accepted and removes needs-info',
+    dispatchers: TRACKER, current: ['status/accepted', 'status/needs-info'],
+    unlabel: 'status/needs-info',
+  },
+  {
     name: 'every dispatcher erroring applies no status (AC3)',
     dispatchers: [{ name: 'boom', module: THROWING_PATH }],
   },

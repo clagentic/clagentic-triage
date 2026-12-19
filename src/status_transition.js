@@ -52,15 +52,23 @@ export async function applyStatus(config, adapter, event, value, { noRegress = [
   const laterLabels = new Set(noRegress.map((v) => statusLabel(config, v)));
 
   const currentLabels = await adapter.get_item_labels(config, event);
-  if (currentLabels.includes(label) || currentLabels.some((l) => laterLabels.has(l))) {
+  if (currentLabels.some((l) => laterLabels.has(l))) {
     return false;
   }
 
   const { toRemove, toApply } = enforceSingleStatus(config, currentLabels, [label]);
+  const present = currentLabels.includes(label);
+  // Already the only status/* label: nothing to do. Present beside another
+  // status/*: drop the others and leave the target in place.
+  if (present && toRemove.length === 0) {
+    return false;
+  }
   for (const stale of toRemove) {
     await adapter.unlabel_item(config, event, stale);
   }
-  await adapter.label_item(config, event, toApply);
+  if (!present) {
+    await adapter.label_item(config, event, toApply);
+  }
   return true;
 }
 
