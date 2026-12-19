@@ -14,7 +14,7 @@ import { tmpdir } from 'os';
 import { randomBytes } from 'crypto';
 import { spawn } from 'child_process';
 
-import { enqueue, readAll, listItems, resolveItem, markItem, getLifecycleState, QueueError } from '../src/queue.js';
+import { enqueue, readAll, listItems, resolveItem, markItem, completeItem, getLifecycleState, QueueError } from '../src/queue.js';
 
 const WRITER = join(dirname(fileURLToPath(import.meta.url)), 'fixtures', 'queue-writer.mjs');
 
@@ -517,6 +517,79 @@ describe('rewrites keep skipped lines', () => {
     assert.deepEqual((await readAll(config)).map((i) => i.id), ['rec-a', 'rec-b']);
     assert.deepEqual((await listItems(config)).map((i) => i.id), ['rec-a', 'rec-b']);
     assert.equal(warn.mock.callCount(), 4);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// completeItem: finishing an 'executing' intent record in place
+// ---------------------------------------------------------------------------
+
+describe('completeItem', () => {
+  const MARKER = { id: 7, created_at: '2026-01-01T00:00:00Z' };
+  const rows = [
+    {
+      name: 'dispatched keeps the marker and link, records the executed classes and resolves now',
+      done: { status: 'dispatched', resolved_action: 'respond,close', labels_applied_at: '2026-02-02T00:00:00.000Z' },
+      expect: { status: 'dispatched', resolved_action: 'respond,close', queue_reason: null, labels_applied_at: '2026-02-02T00:00:00.000Z' },
+    },
+    {
+      name: 'pending becomes the deferred item: reason and results set, resolved_at cleared, intent action dropped',
+      done: { status: 'pending', queue_reason: 'dispatch', dispatch_results: [{ name: 'hook' }] },
+      expect: { status: 'pending', resolved_action: null, resolved_at: null, queue_reason: 'dispatch', dispatch_results: [{ name: 'hook' }] },
+    },
+    {
+      name: 'failed is terminal and records no executed action',
+      done: { status: 'failed' },
+      expect: { status: 'failed', resolved_action: null, queue_reason: null },
+    },
+  ];
+
+  async function seedIntent() {
+    const config = makeConfig(tmpQueuePath());
+    const intent = await enqueue(config, {
+      event: makeEvent(), assessment: makeAssessment(), queue_reason: null,
+      reassessed_from: 'old-1', consumed_comment: MARKER, resolved_status: 'executing', resolved_action: 'respond,close',
+    });
+    return { config, intent };
+  }
+
+  for (const row of rows) {
+    test(row.name, async () => {
+      const { config, intent } = await seedIntent();
+      const updated = await completeItem(config, intent.id, row.done);
+      assert.equal(updated.id, intent.id);
+      assert.deepEqual(updated.consumed_comment, MARKER);
+      assert.equal(updated.reassessed_from, 'old-1');
+      for (const [key, value] of Object.entries(row.expect)) assert.deepEqual(updated[key], value, key);
+      if (row.expect.resolved_at !== null) assert.ok(Date.parse(updated.resolved_at) >= Date.parse(intent.resolved_at));
+      assert.deepEqual(await readAll(config), [updated], 'one record, rewritten in place');
+    });
+  }
+
+  const refusals = [
+    ['an unknown id', (c) => completeItem(c, 'nope', { status: 'dispatched' }), 'not_found'],
+    ['a status outside the completion set', (c, id) => completeItem(c, id, { status: 'approved' }), 'invalid_status'],
+    ['a record that is not executing', async (c, id) => {
+      await completeItem(c, id, { status: 'failed' });
+      return completeItem(c, id, { status: 'dispatched' });
+    }, 'not_executing'],
+  ];
+
+  for (const [name, run, code] of refusals) {
+    test(`refuses ${name}`, async () => {
+      const { config, intent } = await seedIntent();
+      await assert.rejects(() => run(config, intent.id), (err) => err instanceof QueueError && err.code === code);
+    });
+  }
+
+  test('keeps skipped lines byte-for-byte in place', async () => {
+    const { config, intent } = await seedIntent();
+    const garbage = '{"id":"trunc-1","event":{"repo":"example/re';
+    await writeFile(config.pending_queue, `${garbage}\n${(await readFile(config.pending_queue, 'utf8'))}`, 'utf8');
+    await completeItem(config, intent.id, { status: 'dispatched', resolved_action: 'respond' });
+    const lines = (await readFile(config.pending_queue, 'utf8')).split('\n');
+    assert.equal(lines[0], garbage);
+    assert.equal(JSON.parse(lines[1]).status, 'dispatched');
   });
 });
 

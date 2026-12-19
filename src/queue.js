@@ -12,7 +12,7 @@
  *
  * Locking contract (single host, several processes: the watch service and CLI
  * commands share one queue file):
- *   - Every write (enqueue, resolveItem, markItem) runs inside withQueueLock,
+ *   - Every write (enqueue, resolveItem, completeItem, markItem) runs inside withQueueLock,
  *     so each append and each read-modify-write is serialised across processes.
  *   - The lock is the sibling file `<queue>.lock`, created with an exclusive
  *     open ('wx') and holding the owner pid, an owner token and the acquisition
@@ -358,8 +358,8 @@ async function withQueueLock(filePath, fn, config = {}) {
  * @param {{id: number|null, created_at: string|null}|null} [opts.consumed_comment] - Last comment the
  *   assessment saw; a reply must be newer to qualify again. Omitted from the record when null.
  * @param {string|null} [opts.resolved_status] - Append the record already resolved with this status
- *   (e.g. 'dispatched': a verdict that executed immediately and is recorded only so its
- *   consumed_comment and link are the newest entry for the event). Null (default) appends 'pending'.
+ *   (e.g. 'executing': the intent written before an immediate action runs, completed by
+ *   completeItem afterwards). Null (default) appends 'pending'.
  * @param {string|null} [opts.resolved_action] - Action classes executed, for a resolved record.
  * @param {string|null} [opts.labels_applied_at] - ISO time the assessed labels were applied at
  *   enqueue. Omitted from the record when null.
@@ -455,6 +455,71 @@ export async function resolveItem(config, id, { action, resolved_action_class = 
       resolved_at: new Date().toISOString(),
       resolved_action: resolved_action_class,
       dispatch_results,
+    };
+
+    entries[index] = { raw: '', record: updated };
+    await writeEntries(filePath, entries);
+
+    return updated;
+  }, config);
+}
+
+/** Statuses an 'executing' intent record may be completed to. */
+const COMPLETION_STATUSES = ['dispatched', 'pending', 'failed'];
+
+/**
+ * Complete an 'executing' intent record (written by enqueue with
+ * resolved_status 'executing' before an immediate action ran) once the action
+ * has finished. The same record is rewritten in place, under the queue lock, so
+ * one execution leaves one record and the intent never has to be undone.
+ *
+ * - 'dispatched': the action ran; resolved_action names the classes executed.
+ * - 'pending': a dispatch/escalate class deferred to human review; the record
+ *   becomes the pending item (queue_reason and dispatch_results set, resolved_at cleared).
+ * - 'failed': the action threw; the record is terminal and the event is re-assessed on a later poll.
+ *
+ * @param {object} config
+ * @param {string} id
+ * @param {object} opts
+ * @param {'dispatched'|'pending'|'failed'} opts.status
+ * @param {string|null} [opts.resolved_action] - Action classes executed, for 'dispatched'
+ * @param {string|null} [opts.queue_reason] - Required for 'pending'
+ * @param {Array|null} [opts.dispatch_results]
+ * @param {string|null} [opts.labels_applied_at] - Set only when non-null
+ * @returns {Promise<object>} The updated item.
+ * @throws {QueueError} 'invalid_status' for a status outside the completion set,
+ *   'not_found' for an unknown id, 'not_executing' when the record is not in 'executing'.
+ */
+export async function completeItem(config, id, {
+  status, resolved_action = null, queue_reason = null, dispatch_results = null, labels_applied_at = null,
+}) {
+  if (!COMPLETION_STATUSES.includes(status)) {
+    throw new QueueError(`completeItem cannot complete to status: ${status}`, 'invalid_status');
+  }
+
+  const filePath = queuePath(config);
+  return withQueueLock(filePath, async () => {
+    const entries = await readEntries(filePath);
+
+    const index = entries.findIndex((e) => e.record !== null && e.record.id === id);
+    if (index === -1) {
+      throw new QueueError(`Queue item not found: ${id}`, 'not_found');
+    }
+
+    const item = entries[index].record;
+    if (item.status !== 'executing') {
+      throw new QueueError(`Queue item ${id} is not executing (status: ${item.status})`, 'not_executing');
+    }
+
+    const pending = status === 'pending';
+    const updated = {
+      ...item,
+      status,
+      queue_reason: pending ? queue_reason : item.queue_reason,
+      resolved_at: pending ? null : new Date().toISOString(),
+      resolved_action: status === 'dispatched' ? resolved_action : null,
+      dispatch_results,
+      ...(labels_applied_at ? { labels_applied_at } : {}),
     };
 
     entries[index] = { raw: '', record: updated };
