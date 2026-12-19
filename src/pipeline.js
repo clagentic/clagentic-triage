@@ -15,7 +15,7 @@ import { enrich } from './enricher.js';
 import { assess } from './assessor.js';
 import { preFilter, noiseAssessment } from './assessors/pre_filter.js';
 import { route } from './router.js';
-import { enqueue, readAll } from './queue.js';
+import { enqueue, readAll, completeItem } from './queue.js';
 import { dispatch } from './dispatchers/index.js';
 import { runHooks } from './hooks/index.js';
 import { runBackfill } from './backfill.js';
@@ -34,6 +34,21 @@ import {
 // ---------------------------------------------------------------------------
 // Single-action execution (T7, lr-f0f2: extracted so classes[] can loop it)
 // ---------------------------------------------------------------------------
+
+/**
+ * The action classes an Assessment names, in order. A legacy singular
+ * suggested_action.class is a one-element list.
+ *
+ * @param {object} assessment
+ * @returns {string[]}
+ */
+function _actionClasses(assessment) {
+  const suggestedAction = assessment.suggested_action ?? {};
+  if (Array.isArray(suggestedAction.classes)) {
+    return suggestedAction.classes;
+  }
+  return typeof suggestedAction.class === 'string' ? [suggestedAction.class] : [];
+}
 
 /**
  * Execute exactly one action class described by an auto-approved Assessment
@@ -154,12 +169,7 @@ async function _executeSingleAction(config, event, assessment, adapter, actionCl
 // these two functions directly against a spy adapter is more reliable than
 // re-deriving their logic a second time in test-only code that can drift.
 export async function _executeAction(config, event, assessment, adapter) {
-  const suggestedAction = assessment.suggested_action ?? {};
-  const classes = Array.isArray(suggestedAction.classes)
-    ? suggestedAction.classes
-    : typeof suggestedAction.class === 'string'
-      ? [suggestedAction.class]
-      : [];
+  const classes = _actionClasses(assessment);
 
   const actionsTaken = [];
   let queueReason = null;
@@ -394,6 +404,11 @@ export async function _fetchThread(config, event, adapter) {
  *
  * Never throws — all errors are captured as PipelineResult with status='error'.
  *
+ * An immediately executed verdict writes an 'executing' queue record first and
+ * completes it afterwards. 'executing' means the intent was recorded before the
+ * action; the action may or may not have run. A crash between the intent write
+ * and the action leaves the event skipped (at-most-once: the action is never repeated).
+ *
  * @param {object} config
  * @param {object} event    - Normalized Event from adapter
  * @param {object} adapter  - Source adapter
@@ -508,13 +523,40 @@ export async function processEvent(config, event, adapter, { comments = null, re
     }
 
     // Stage 4: Dispatch — execute the adapter action(s).
+    //
+    // Intent first: a resolved 'executing' record carrying the consumed-comment
+    // marker is written BEFORE the action runs and completed after it. If a
+    // post-action write fails, the record still marks the thread consumed, so a
+    // later poll cannot re-execute the same reply. If the intent cannot be
+    // written, nothing runs: the throw below becomes this event's error result.
+    let intent;
+    try {
+      intent = await enqueue(config, {
+        event: enrichedEvent,
+        assessment,
+        queue_reason: null,
+        reassessed_from: reassessedFrom,
+        consumed_comment: consumedComment,
+        resolved_status: 'executing',
+        resolved_action: _actionClasses(assessment).join(','),
+      });
+    } catch (queueErr) {
+      throw new Error(`queue record write failed before the action ran; no action executed: ${queueErr.message}`);
+    }
+
     // Pass enrichedEvent so dispatchers receive the full context block.
-    const { actions_taken, queue_reason: deferredQueueReason, dispatch_results } = await _executeAction(
-      config,
-      enrichedEvent,
-      assessment,
-      adapter,
-    );
+    let executed;
+    try {
+      executed = await _executeAction(config, enrichedEvent, assessment, adapter);
+    } catch (actionErr) {
+      try {
+        await completeItem(config, intent.id, { status: 'failed' });
+      } catch (queueErr) {
+        console.warn(`[pipeline] could not mark intent record ${intent.id} failed for event ${eventId}: ${queueErr.message}`);
+      }
+      throw actionErr;
+    }
+    const { actions_taken, queue_reason: deferredQueueReason, dispatch_results } = executed;
 
     // 'dispatch' and 'escalate' classes always land in the pending queue even
     // when they are in auto_approve. A multi-action verdict (T7, lr-f0f2) may
@@ -532,18 +574,17 @@ export async function processEvent(config, event, adapter, { comments = null, re
         console.warn(`[pipeline] label_item failed for event ${eventId}: ${labelErr.message}`);
       }
 
+      // The intent record becomes the pending item; on failure it stays
+      // 'executing' and keeps the consumed reply consumed.
       try {
-        await enqueue(config, {
-          event: enrichedEvent,
-          assessment,
+        await completeItem(config, intent.id, {
+          status: 'pending',
           queue_reason: deferredQueueReason,
           dispatch_results,
-          reassessed_from: reassessedFrom,
-          consumed_comment: consumedComment,
           labels_applied_at: labelsAppliedAt,
         });
       } catch (queueErr) {
-        console.warn(`[pipeline] enqueue failed for event ${eventId}: ${queueErr.message}`);
+        console.warn(`[pipeline] could not complete queue record ${intent.id} for event ${eventId}: ${queueErr.message}`);
       }
 
       return {
@@ -569,25 +610,17 @@ export async function processEvent(config, event, adapter, { comments = null, re
       console.warn(`[pipeline] label_item failed for event ${eventId}: ${labelErr.message}`);
     }
 
-    // A re-assessment that executes at once leaves no queue entry, and an action
-    // like an approve posts no comment, so nothing would show the thread was
-    // consumed and every later updated poll would re-run it. Record a resolved
-    // entry carrying the marker and the link; it becomes the newest for the event.
-    if (reassessedFrom) {
-      try {
-        await enqueue(config, {
-          event: enrichedEvent,
-          assessment,
-          queue_reason: null,
-          reassessed_from: reassessedFrom,
-          consumed_comment: consumedComment,
-          resolved_status: 'dispatched',
-          resolved_action: actions_taken.join(','),
-          labels_applied_at: labelsAppliedAt,
-        });
-      } catch (queueErr) {
-        console.warn(`[pipeline] could not record dispatched re-assessment for event ${eventId}: ${queueErr.message}`);
-      }
+    // Complete the intent record. An action like an approve posts no comment, so
+    // this record (marker and link) is what shows the thread was consumed. On
+    // failure it stays 'executing', which runPipeline skips like 'dispatched'.
+    try {
+      await completeItem(config, intent.id, {
+        status: 'dispatched',
+        resolved_action: actions_taken.join(','),
+        labels_applied_at: labelsAppliedAt,
+      });
+    } catch (queueErr) {
+      console.warn(`[pipeline] could not complete queue record ${intent.id} for event ${eventId}: ${queueErr.message}`);
     }
 
     return {
@@ -633,7 +666,7 @@ export async function processEvent(config, event, adapter, { comments = null, re
  * @returns {boolean}
  */
 function _isReplyCheckableTerminal(item, event) {
-  if (!item || !['approved', 'overridden', 'dispatched'].includes(item.status)) {
+  if (!item || !['approved', 'overridden', 'dispatched', 'executing'].includes(item.status)) {
     return false;
   }
   if (!isAwaitingInfoVerdict(item.assessment)) {
@@ -697,9 +730,15 @@ export async function runPipeline(config, events, adapter) {
       }
     }
     for (const item of latestByEvent.values()) {
-      // 'dispatched' records a re-assessment that already executed; the event stays skipped.
+      // 'dispatched' records an execution that completed. 'executing' means only that the
+      // intent was recorded before the action; the action may or may not have run (a failed
+      // completion write or a crash between the intent write and the action leaves it newest).
+      // By design the event stays skipped, so the action is at-most-once and never repeated;
+      // an awaiting-info verdict can still be reply-checked.
+      // 'failed' is not skipped, so the event is re-assessed like a rejected one.
       const parkedResolved =
-        item.status === 'dispatched' || (item.status === 'overridden' && isAwaitingInfoVerdict(item.assessment));
+        item.status === 'dispatched' || item.status === 'executing'
+        || (item.status === 'overridden' && isAwaitingInfoVerdict(item.assessment));
       if (item.status !== 'pending' && item.status !== 'approved' && !parkedResolved) {
         continue;
       }

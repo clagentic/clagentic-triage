@@ -1025,6 +1025,8 @@ describe('runPipeline — awaiting_info reply detection (lr-910ca2)', () => {
 // ---------------------------------------------------------------------------
 
 import { resolveItem as _resolveItem } from '../src/queue.js';
+import { writeFile as _writeFile, rm as _rm, mkdir as _mkdir } from 'node:fs/promises';
+import { dirname as _dirname } from 'node:path';
 import { startLlmStub, NEEDS_INFO_VERDICT } from './fixtures/llm-stub.js';
 
 const REPORTER = { id: 101, user: { login: 'reporter', type: 'User' }, body: 'running console v2.3.4', created_at: '2026-12-01T00:00:00Z' };
@@ -1152,6 +1154,24 @@ const THREAD_ROWS = [
     listCalls: 1, assessCalls: 0, acts: 0, prompt: [], old: 'overridden',
   },
   {
+    name: 'a terminal item whose fresh verdict executes and whose commit write fails is not executed again on the next poll (AC1)',
+    seed: { status: 'approved' }, event: { comment_count: 1, metadata: { updated_at: FAR_FUTURE } }, comments: [REPORTER_NEW],
+    verdict: CLOSE_VERDICT, autoApprove: ['close'], commitFails: true,
+    polls: 2, listCalls: 1, assessCalls: 1, acts: 1, prompt: [/v2\.3\.4/], old: 'approved', freshStatus: 'executing',
+  },
+  {
+    name: 'a first-time event whose verdict executes and whose commit write fails leaves the intent record newest and is not executed again (AC2)',
+    event: { comment_count: 1 }, comments: [REPORTER],
+    verdict: CLOSE_VERDICT, autoApprove: ['close'], commitFails: true,
+    polls: 2, listCalls: 1, assessCalls: 1, acts: 1, prompt: [/v2\.3\.4/], freshStatus: 'executing',
+  },
+  {
+    name: 'a first-time event whose verdict executes with every write succeeding leaves one dispatched record and is not assessed again',
+    event: { comment_count: 1 }, comments: [REPORTER],
+    verdict: CLOSE_VERDICT, autoApprove: ['close'],
+    polls: 2, listCalls: 1, assessCalls: 1, acts: 1, prompt: [/v2\.3\.4/], freshStatus: 'dispatched',
+  },
+  {
     name: 'terminal item whose last comment is the bot enqueues nothing (AC5)',
     seed: { status: 'approved' }, event: { comment_count: 2, metadata: { updated_at: FAR_FUTURE } }, comments: [REPORTER, BOT],
     listCalls: 1, prompt: [], old: 'approved',
@@ -1180,7 +1200,9 @@ describe('runPipeline — comment folding and terminal reply-check', () => {
           runner_url: stub.url,
           model: 'm',
           github_token: () => null,
+          ...(row.commitFails ? { queue_lock_timeout_ms: 50 } : {}),
         });
+        const lockPath = `${config.pending_queue}.lock`;
         const parked = {
           event: makeEvent({ id: 'owner/repo#328', number: 328, body: row.seed?.body ?? 'It does not work.' }),
           assessment: makeAssessment({
@@ -1214,7 +1236,13 @@ describe('runPipeline — comment folding and terminal reply-check', () => {
             return thread;
           },
           post_comment: async () => { acts += 1; if (row.botReplies) thread.push(BOT); },
-          close_item: async () => { acts += 1; },
+          close_item: async () => {
+            acts += 1;
+            // A live holder of the queue lock makes the post-action write time out, after the intent write succeeded.
+            if (row.commitFails) {
+              await _writeFile(lockPath, JSON.stringify({ pid: process.pid, token: 'test-holder', acquired_at: new Date().toISOString() }));
+            }
+          },
         });
         const polled = row.poll === false
           ? []
@@ -1225,6 +1253,7 @@ describe('runPipeline — comment folding and terminal reply-check', () => {
           ({ errors } = await runPipeline(config, polled, adapter));
           assert.equal(errors.length, 0);
           if (poll === 0) thread.push(...(row.between ?? []));
+          if (poll === 0 && row.commitFails) await _rm(lockPath);
           if (poll === 0 && row.rejectNewestAfterFirst) {
             const newest = (await _readAll(config)).at(-1);
             await _resolveItem(config, newest.id, { action: 'rejected' });
@@ -1244,7 +1273,7 @@ describe('runPipeline — comment folding and terminal reply-check', () => {
         assert.equal(fresh.length, row.freshCount ?? (row.fresh || row.freshStatus ? 1 : 0));
         if (row.freshStatus) {
           assert.equal(fresh[0].status, row.freshStatus);
-          assert.equal(fresh[0].reassessed_from, seeded.id);
+          assert.equal(fresh[0].reassessed_from, seeded?.id);
           assert.equal(fresh[0].consumed_comment.id, row.comments.at(-1).id);
         }
         if (row.fresh) {
@@ -1257,6 +1286,101 @@ describe('runPipeline — comment folding and terminal reply-check', () => {
           const old = after.find((i) => i.id === seeded.id);
           assert.equal(old.status, row.old);
           if (row.old !== 'superseded' && !row.raceResolve) assert.deepEqual(old, seeded, 'a resolved entry is never mutated');
+        }
+      } finally {
+        await stub.close();
+      }
+    });
+  }
+});
+
+// ---------------------------------------------------------------------------
+// processEvent — immediate execution leaves an intent record, completed after the action
+//
+// Real processEvent/runPipeline, real queue file, local model stub. Failures are
+// injected at the queue boundary: a live holder of the queue lock with a short
+// timeout makes a queue write fail while the rest of the pipeline runs.
+// ---------------------------------------------------------------------------
+
+import { processEvent } from '../src/pipeline.js';
+
+const CLOSE_AND_ESCALATE_VERDICT = {
+  ...DISPATCH_VERDICT,
+  suggested_action: { classes: ['close', 'escalate'], body: null, dispatch_target: null, labels: [] },
+};
+
+const EXECUTION_ROWS = [
+  {
+    name: 'an intent write failure runs no action and returns an error naming the record write (AC3)',
+    lockBefore: true, status: 'error', error: /queue record write failed/, acts: 0, records: [],
+  },
+  {
+    name: 'all writes succeeding leave exactly one dispatched record with the executed classes, marker and link (AC4)',
+    status: 'dispatched', acts: 1, records: [{ status: 'dispatched', resolved_action: 'close', reassessed_from: 'prev-1', consumed: 101 }],
+  },
+  {
+    name: 'a verdict that also defers a class leaves exactly one pending record with the deferred reason (AC4)',
+    verdict: CLOSE_AND_ESCALATE_VERDICT, autoApprove: ['close', 'escalate'],
+    status: 'queued', acts: 1, records: [{ status: 'pending', queue_reason: 'escalate', resolved_action: null, reassessed_from: 'prev-1', consumed: 101 }],
+  },
+  {
+    name: 'an adapter action that throws ends the intent record failed and returns an error; the next poll re-assesses (AC5)',
+    throwOnce: true, status: 'error', error: /adapter exploded/, acts: 1,
+    records: [{ status: 'failed', resolved_action: null }],
+    thenPoll: { acts: 2, records: [{ status: 'failed' }, { status: 'dispatched', resolved_action: 'close' }] },
+  },
+];
+
+describe('processEvent — intent then commit for immediate execution', () => {
+  for (const row of EXECUTION_ROWS) {
+    it(row.name, async () => {
+      const stub = await startLlmStub(row.verdict ?? CLOSE_VERDICT);
+      try {
+        const config = makeConfig({
+          auto_approve: row.autoApprove ?? ['close'],
+          pending_queue: _tmpQueuePath(),
+          runner: 'openai-compatible',
+          runner_url: stub.url,
+          model: 'm',
+          github_token: () => null,
+          queue_lock_timeout_ms: 50,
+        });
+        let acts = 0;
+        const adapter = makeAdapter({
+          close_item: async () => {
+            acts += 1;
+            if (row.throwOnce && acts === 1) throw new Error('adapter exploded');
+          },
+        });
+        const lockPath = `${config.pending_queue}.lock`;
+        if (row.lockBefore) {
+          await _mkdir(_dirname(lockPath), { recursive: true });
+          await _writeFile(lockPath, JSON.stringify({ pid: process.pid, token: 'test-holder', acquired_at: new Date().toISOString() }));
+        }
+
+        const result = await processEvent(config, makeEvent(), adapter, { comments: [REPORTER], reassessedFrom: row.records?.[0]?.reassessed_from });
+
+        assert.equal(result.status, row.status);
+        if (row.error) assert.match(result.error, row.error);
+        assert.equal(acts, row.acts, 'executed actions');
+        const checkRecords = async (expected) => {
+          const records = await _readAll(config);
+          assert.equal(records.length, expected.length);
+          expected.forEach((want, i) => {
+            assert.equal(records[i].status, want.status);
+            if ('resolved_action' in want) assert.equal(records[i].resolved_action, want.resolved_action);
+            if (want.queue_reason) assert.equal(records[i].queue_reason, want.queue_reason);
+            if (want.reassessed_from) assert.equal(records[i].reassessed_from, want.reassessed_from);
+            if (want.consumed) assert.equal(records[i].consumed_comment.id, want.consumed);
+          });
+        };
+        await checkRecords(row.records);
+
+        if (row.thenPoll) {
+          const { errors } = await runPipeline(config, [makeEvent({ comment_count: 1 })], adapter);
+          assert.equal(errors.length, 0);
+          assert.equal(acts, row.thenPoll.acts);
+          await checkRecords(row.thenPoll.records);
         }
       } finally {
         await stub.close();
