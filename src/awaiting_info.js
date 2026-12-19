@@ -51,7 +51,7 @@ import { resolveItem } from './queue.js';
 
 /** status/* label value applied when an item enters awaiting_info, matching
  * the vocabulary src/stale.js already reads/writes for the same state. */
-const NEEDS_INFO_VALUE = 'needs-info';
+export const NEEDS_INFO_VALUE = 'needs-info';
 
 // ---------------------------------------------------------------------------
 // Classification (used by src/pipeline.js when queuing a new verdict)

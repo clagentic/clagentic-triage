@@ -96,13 +96,13 @@ const LABEL_ROWS = [
     name: 'approve applies labels after the action classes with auto_label false (AC1)',
     command: 'approve', classes: ['respond', 'dispatch'],
     labels: ['kind/bug', 'priority/p1'], marked: true,
-    expect: [['post_comment'], ['label_item', ['kind/bug', 'priority/p1']]],
+    expect: [['post_comment'], ['label_item', ['kind/bug', 'priority/p1']], ['label_item', ['status/accepted']]],
   },
   {
     name: 'override to dispatch applies labels (AC2)',
     command: 'override', classes: ['respond'],
     labels: ['kind/bug'], marked: true,
-    expect: [['label_item', ['kind/bug']]],
+    expect: [['label_item', ['kind/bug']], ['label_item', ['status/accepted']]],
   },
   {
     name: 'single-status invariant: stale status label removed before the new one is applied',
@@ -159,6 +159,92 @@ describe('CLI approve/override label application', () => {
       const [resolved] = await readAll(config);
       assert.notEqual(resolved.status, 'pending');
       assert.equal(typeof resolved.labels_applied_at === 'string', row.marked ?? false, 'labels_applied_at (AC7)');
+    });
+  }
+});
+
+// A dispatch that returns a task id applies status/accepted on both CLI paths,
+// whatever auto_label says. Real approve/override commands, noop dispatcher
+// (returns an id) or a module that throws (returns none).
+const THROWING_DISPATCHER = fileURLToPath(new URL('./fixtures/throwing-dispatcher.js', import.meta.url));
+
+const ACCEPTED_ROWS = [
+  {
+    name: 'approve with a dispatcher returning an id applies status/accepted (AC2)',
+    command: 'approve', classes: ['dispatch'],
+    expect: [['label_item', ['status/accepted']]],
+  },
+  {
+    name: 'approve removes a prior status/needs-info (AC2)',
+    command: 'approve', classes: ['dispatch'], current: ['status/needs-info'],
+    expect: [['unlabel_item', 'status/needs-info'], ['label_item', ['status/accepted']]],
+  },
+  {
+    name: 'override --action dispatch applies status/accepted (AC2)',
+    command: 'override', classes: ['respond'],
+    expect: [['label_item', ['status/accepted']]],
+  },
+  {
+    name: 'override --action dispatch removes a prior status/needs-info (AC2)',
+    command: 'override', classes: ['respond'], current: ['status/needs-info'],
+    expect: [['unlabel_item', 'status/needs-info'], ['label_item', ['status/accepted']]],
+  },
+  ...['approve', 'override'].map((command) => ({
+    name: `${command}: every dispatcher erroring applies no status (AC3)`,
+    command, classes: command === 'approve' ? ['dispatch'] : ['respond'],
+    configExtra: { dispatchers: [{ name: 'boom', module: THROWING_DISPATCHER }] },
+    expect: [],
+  })),
+  ...['approve', 'override'].map((command) => ({
+    name: `${command}: no dispatcher configured applies no status (AC3)`,
+    command, classes: command === 'approve' ? ['dispatch'] : ['respond'],
+    configExtra: { dispatchers: [] },
+    expect: [],
+  })),
+  ...['in-progress', 'in-review', 'awaiting-release', 'released'].map((later) => ({
+    name: `approve: an issue carrying status/${later} keeps it (AC4)`,
+    command: 'approve', classes: ['dispatch'], current: [`status/${later}`],
+    expect: [],
+  })),
+  {
+    name: 'approve: a label failure only warns and the item still resolves (AC5)',
+    command: 'approve', classes: ['dispatch'], labelError: new Error('boom'),
+    expect: [], warn: /accepted status not applied.*boom/,
+  },
+  {
+    name: 'override: an adapter load failure only warns and the item still resolves (AC5)',
+    command: 'override', classes: ['respond'], loadError: new Error('load boom'),
+    expect: [], warn: /accepted status not applied.*load boom/,
+  },
+];
+
+describe('CLI approve/override dispatch applies status/accepted', () => {
+  for (const row of ACCEPTED_ROWS) {
+    it(row.name, async () => {
+      const { config, configPath } = await setup({ auto_label: false, ...row.configExtra });
+      const item = await enqueue(config, {
+        event: EVENT, assessment: assessment([], row.classes), queue_reason: 'low_confidence',
+      });
+      const { adapter, calls } = stubAdapter(row);
+      const argv = row.command === 'override'
+        ? ['override', item.id, '--action', 'dispatch', '--config', configPath]
+        : ['approve', item.id, '--config', configPath];
+
+      const origWarn = console.warn;
+      const warns = [];
+      console.warn = (s) => { warns.push(String(s)); };
+      let stderr;
+      try {
+        stderr = await runMain(argv, adapter, row.loadError);
+      } finally {
+        console.warn = origWarn;
+      }
+
+      assert.deepEqual(calls, row.expect);
+      if (row.warn) assert.match(warns.join('\n') + stderr, row.warn);
+      const [resolved] = await readAll(config);
+      assert.equal(resolved.status, row.command === 'override' ? 'overridden' : 'approved');
+      assert.equal(Array.isArray(resolved.dispatch_results), true, 'dispatch_results recorded');
     });
   }
 });
