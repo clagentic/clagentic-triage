@@ -11,6 +11,8 @@ node_modules/
 .scratch-*
 pr-body-*.txt
 test-out.txt
+# Root test-output dumps (test-output-<id>.txt) left by agent runs (lr-e3fd)
+test-output*.txt
 
 # Agent run-log / probe scratch: dotfiles left by agent sessions in any
 # subdir (e.g. tests/.run-*.txt, tests/.probe2.test.js, tests/.pr-body-*.txt)
