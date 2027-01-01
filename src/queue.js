@@ -424,10 +424,20 @@ function _noAssessment() {
 }
 
 /**
+ * The time to record as the moment a thread was read, taken just before the read:
+ * just under the whole second, as the source stamps comments by the second.
+ */
+export function threadReadTime() {
+  return new Date(Math.floor(Date.now() / 1000) * 1000 - 1).toISOString();
+}
+
+/**
  * Record that an issue was answered (DD-022). Every pending entry of the issue
  * becomes 'answered'. With none pending, or when the newest entry is still not an
  * answered one, an 'answered' record is added, so the poll always judges the issue
  * by an answered entry. Repeating the call for the same comment writes nothing.
+ * With `queued_before` only the pending entries queued up to then are answered,
+ * no record is added, and with none of them the file is not written.
  *
  * @param {object} config
  * @param {object} opts
@@ -437,17 +447,33 @@ function _noAssessment() {
  *   resolved_at, so nothing the read did not hold counts as seen
  * @param {{id: number|null, created_at: string|null}|null} [opts.consumed_comment] - last
  *   comment in the thread before the answer
- * @returns {Promise<string[]>} ids of the entries that were pending
+ * @param {string} [opts.resolved_action]
+ * @param {string} [opts.queued_before] - ISO time of the answer; an unreadable one takes no entry
+ * @param {boolean} [opts.dry_run] - with queued_before: write nothing
+ * @returns {Promise<string[]>} ids of the entries that were answered, or with dry_run would be
  */
-export async function answerIssue(config, { event, comment_url, read_at, consumed_comment = null }) {
+export async function answerIssue(config, {
+  event, comment_url, read_at, consumed_comment = null, resolved_action = 'respond', queued_before, dry_run = false,
+}) {
   const filePath = queuePath(config);
+  const limited = queued_before !== undefined;
+  const waits = (record) => record?.event.id === event.id && record.status === 'pending'
+    && (!limited || Date.parse(record.queued_at ?? record.created_at) <= Date.parse(queued_before));
+  if (limited) {
+    // Looked at without the lock first: an issue with nothing waiting costs no write.
+    const waiting = (await readAll(config)).filter(waits).map((record) => record.id);
+    if (dry_run || waiting.length === 0) {
+      return waiting;
+    }
+  }
   return withQueueLock(filePath, async () => {
     const entries = await readEntries(filePath);
     const ofIssue = entries.filter((e) => e.record?.event.id === event.id);
-    const pending = ofIssue.filter((e) => e.record.status === 'pending');
+    const pending = ofIssue.filter((e) => waits(e.record));
     const newest = ofIssue.at(-1)?.record;
 
-    if (pending.length === 0 && newest?.status === 'answered' && newest.comment_url === comment_url) {
+    const recorded = newest?.status === 'answered' && newest.comment_url === comment_url;
+    if (pending.length === 0 && (limited || recorded)) {
       return [];
     }
 
@@ -457,7 +483,7 @@ export async function answerIssue(config, { event, comment_url, read_at, consume
         ...rest,
         status: 'answered',
         resolved_at: read_at,
-        resolved_action: 'respond',
+        resolved_action,
         comment_url,
         ...(consumed_comment ? { consumed_comment } : {}),
       };
@@ -465,7 +491,7 @@ export async function answerIssue(config, { event, comment_url, read_at, consume
     for (const entry of pending) {
       entry.record = answer(entry.record);
     }
-    if (pending.length === 0 || ofIssue.at(-1).record.status !== 'answered') {
+    if (!limited && (pending.length === 0 || ofIssue.at(-1).record.status !== 'answered')) {
       const assessment = newest?.assessment ?? _noAssessment();
       entries.push({ raw: '', record: answer(_newItem({ event, assessment, queue_reason: 'answered' })) });
     }

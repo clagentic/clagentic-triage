@@ -5,7 +5,7 @@
  */
 
 import { isPersonComment } from './awaiting_info.js';
-import { answerIssue, readAll } from './queue.js';
+import { answerIssue, readAll, threadReadTime } from './queue.js';
 
 /** Every hidden mark of triage starts like this; in our own comment one counts. */
 const OWN_MARK = '<!-- clagentic-triage:';
@@ -76,8 +76,7 @@ export async function replyToIssue(config, adapter, { repo, number, readText, dr
     return _refused(`${name} is a pull request; only issues are answered`);
   }
 
-  // Just under the whole second, as the source stamps comments by the second.
-  const readAt = new Date(Math.floor(Date.now() / 1000) * 1000 - 1).toISOString();
+  const readAt = threadReadTime();
   const comments = await adapter.list_comments(config, issue);
   const { index, unanswered } = await _findPosted(config, adapter, comments, text);
   const posted = index === -1 ? null : comments[index];

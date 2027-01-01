@@ -322,6 +322,7 @@ async function _tellIssue(config, adapter, releaseEvent, issue, dryRun) {
   const action = [
     notice.told ? 'comment already there' : 'comment',
     ...(notice.status ? [`label ${notice.status}`] : []),
+    ...(notice.taken.length > 0 ? [`take off entries ${notice.taken.join(' ')}`] : []),
     ...(close ? ['close as completed'] : []),
     ...(leftOpen ? ['left open: a person wrote after the beta notice'] : []),
   ].join(', ');

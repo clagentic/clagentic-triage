@@ -165,6 +165,11 @@ not an App or bot, writes a comment that was not in the thread `reply` read. The
 whole thread is assessed and gives a new entry that names the answered one. Comments are
 read only when the issue was updated after that read, so the answer itself causes one read.
 
+A release notice answers an issue too, whether it is posted now or stands there already:
+the pending entries queued before the notice become `answered`, with the address of the
+notice and `resolved_action` `release_notice`. No record is added. None is taken off when a
+person, not an App or bot, wrote after any release notice of triage on the issue.
+
 ### Failed model calls
 
 `assessment_failed` is not a verdict: the model gave no usable answer (unreachable, error exit,
