@@ -122,6 +122,11 @@ Review the pending queue:
 clagentic-triage review
 ```
 
+An item whose model call failed is listed with the cause and the number of
+attempts instead of a verdict. The poll assesses it again with a growing wait, and
+it is left for you only when the attempts are used up. See
+[Failed model calls](docs/ARCHITECTURE.md#failed-model-calls).
+
 Approve, override, or reject a queued verdict:
 
 ```
@@ -149,7 +154,8 @@ and single-status rule as `approve`) for an item in any status; it runs no
 action class and leaves the item unchanged. `retriage` assesses the item's
 issue or PR again with its current comments folded in and queues or
 dispatches the fresh verdict, which records the old item id. A pending item
-is marked `superseded`; a resolved item is left as is.
+is marked `superseded`; a resolved item is left as is. When the model call fails,
+`retriage` changes nothing, prints the cause and exits 1.
 
 Every assessment folds the issue's existing comments (oldest first, each
 attributed to its author) into the body the assessor sees; no comment fetch is

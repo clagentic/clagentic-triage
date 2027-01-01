@@ -122,6 +122,7 @@ src/
     index.js        # Config module entry point
   webhooks/
     server.js       # Provider-agnostic inbound webhook server
+  assessment_retry.js # Retry schedule for failed model calls
   assessor.js       # LLM assessment: enriched event + intent → verdict
   enricher.js       # Context enrichment: intent file, repo context files
   llm.js            # LLM runner dispatch (claude-cli / anthropic-api / openai-compatible / clagentic-router)
@@ -149,6 +150,22 @@ passed to that backend. See [CONFIG.md](CONFIG.md) for the full runner reference
 The approval gate checks `config.auto_approve[]`. Each entry is an action class (`approve`, `respond`, `close`, `dispatch`, `escalate`). If the assessed action class appears in `auto_approve`, it executes immediately. Otherwise the verdict is written to the pending queue for human review.
 
 The pending queue is a simple JSONL file (or pluggable store) that a human reviews and approves/overrides via CLI or web UI.
+
+Each pending item says why it waits in `queue_reason`: `awaiting_approval`, `awaiting_info`,
+`low_confidence`, `dispatch`, `escalate` or `assessment_failed`.
+
+### Failed model calls
+
+`assessment_failed` is not a verdict: the model gave no usable answer (unreachable, error exit,
+timeout, unreadable or incomplete response). The assessment carries
+`assessment_failed: { code, message }`, and the item carries `retry: { attempts, next_at }`.
+Nothing is executed or labelled for it, whatever `auto_approve` says.
+
+A poll assesses the item again once `next_at` has passed, if it lists the event. The same entry is
+rewritten: with a real verdict it is routed by the normal rules and loses `retry`. The wait is
+5 minutes after the first failure and doubles to at most 60 minutes. After 12 attempts (about
+8 hours) `next_at` is `null`, hooks run, and the item stays pending for a person.
+An item resolved while the model is being asked keeps that resolution, and nothing is executed.
 
 ## Dispatch hooks — universality
 
