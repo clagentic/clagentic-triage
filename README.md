@@ -146,6 +146,7 @@ status, before taking any action. Two verbs cover the resolved-item cases:
 
 ```
 clagentic-triage label <id>
+clagentic-triage release-notice <owner/repo> <tag> --dry-run
 clagentic-triage retriage <id>
 ```
 

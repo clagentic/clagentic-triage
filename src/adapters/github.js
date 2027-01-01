@@ -331,6 +331,10 @@ async function _fetchPaginated(url, token, cacheKey, { stopAt, maxPages = Infini
       throw new AdapterError('GitHub token invalid or missing', 'auth_failure');
     }
 
+    if (res.status === 429 || (res.status === 403 && res.headers.get('X-RateLimit-Remaining') === '0')) {
+      throw new AdapterError(`GitHub API rate limited: HTTP ${res.status}${_rateLimitHint(res.headers)}`, 'rate_limited');
+    }
+
     if (res.status === 403) {
       const retryAfter = res.headers.get('Retry-After');
       if (retryAfter) {
@@ -344,7 +348,7 @@ async function _fetchPaginated(url, token, cacheKey, { stopAt, maxPages = Infini
 
     if (!res.ok) {
       // Non-2xx other than the above — caller decides whether to throw or continue
-      return { items: [], status: res.status };
+      return { items: [], status: res.status, res };
     }
 
     // Capture ETag from first page. We do NOT write the cache entry here —
@@ -376,6 +380,105 @@ async function _fetchPaginated(url, token, cacheKey, { stopAt, maxPages = Infini
   }
 
   return { items, status: 200, pendingEtag, pages };
+}
+
+/**
+ * Build the error for a refused REST call, with a code saying whether waiting
+ * can help: 'rate_limited' (back off), 'gone' and 'locked' (it cannot), else
+ * 'auth_failure', 'forbidden' or none.
+ *
+ * @param {Response} res
+ * @param {string} what - the method that failed, used in the message
+ * @returns {Promise<AdapterError>}
+ */
+async function _apiError(res, what) {
+  let detail = '';
+  try {
+    detail = (await res.json())?.message ?? '';
+  } catch {
+    // No JSON body: the status alone classifies the failure.
+  }
+  const text = `${what} failed: ${res.status} ${res.statusText}`;
+  const limited =
+    res.status === 429 ||
+    (res.status === 403 &&
+      (Boolean(res.headers?.get('Retry-After')) ||
+        res.headers?.get('X-RateLimit-Remaining') === '0' ||
+        /rate limit/i.test(detail)));
+  if (limited) {
+    return new AdapterError(`${text}${_rateLimitHint(res.headers)}`, 'rate_limited');
+  }
+  if (res.status === 404 || res.status === 410) {
+    return new AdapterError(text, 'gone');
+  }
+  if (res.status === 403) {
+    return new AdapterError(text, /locked/i.test(detail) ? 'locked' : 'forbidden');
+  }
+  return new AdapterError(text, res.status === 401 ? 'auth_failure' : undefined);
+}
+
+/**
+ * POST a GraphQL query and return its `data`. Rate limits raise 'rate_limited'
+ * whether GitHub says so by HTTP status or in the `errors` array.
+ *
+ * @param {string} token
+ * @param {string} query
+ * @param {object} variables
+ * @param {string} what - the method asking, used in error messages
+ * @returns {Promise<object>}
+ */
+async function _graphql(token, query, variables, what) {
+  const res = await _api_fetch(GITHUB_GRAPHQL_API, {
+    method: 'POST',
+    headers: { ..._headers(token), 'Content-Type': 'application/json' },
+    body: JSON.stringify({ query, variables }),
+  });
+
+  if (res.status === 401) {
+    throw new AdapterError('GitHub token invalid or missing', 'auth_failure');
+  }
+
+  if (res.status === 403 || res.status === 429) {
+    // GraphQL secondary/primary rate limiting can surface as an HTTP-level
+    // 403/429 (same as REST — see _fetchPaginated's Retry-After branch)
+    // rather than only via the query-level `errors` array below. Surface the
+    // reset/retry hint the same way so callers (the lifecycle poll loop) can
+    // back off instead of retrying immediately next cycle (lr-b3a052).
+    throw new AdapterError(
+      `${what} rate limited: HTTP ${res.status}${_rateLimitHint(res.headers)}`,
+      'rate_limited',
+    );
+  }
+
+  if (!res.ok) {
+    throw new AdapterError(`${what} failed: ${res.status} ${res.statusText}`);
+  }
+
+  const data = await res.json();
+
+  // GraphQL returns 200 with an `errors` array on query-level failures
+  // (e.g. bad credentials, or a rate-limit rejection, can surface here
+  // instead of via HTTP status — GitHub's GraphQL endpoint returns 200 with
+  // a RATE_LIMITED-typed error, or a message containing "API rate limit",
+  // when the installation's GraphQL point budget is exhausted).
+  if (Array.isArray(data.errors) && data.errors.length > 0) {
+    const authError = data.errors.find((e) => e.type === 'UNAUTHORIZED' || e.type === 'FORBIDDEN');
+    if (authError) {
+      throw new AdapterError(`GitHub GraphQL auth failure: ${authError.message}`, 'auth_failure');
+    }
+    const rateLimitError = data.errors.find(
+      (e) => e.type === 'RATE_LIMITED' || /rate limit/i.test(e.message ?? ''),
+    );
+    if (rateLimitError) {
+      throw new AdapterError(
+        `${what} GraphQL rate limit: ${rateLimitError.message}${_rateLimitHint(res.headers)}`,
+        'rate_limited',
+      );
+    }
+    throw new AdapterError(`${what} GraphQL error: ${data.errors.map((e) => e.message).join('; ')}`);
+  }
+
+  return data.data;
 }
 
 // ---------------------------------------------------------------------------
@@ -630,9 +733,9 @@ function _filterAndNormalize(raw, repo, config, allowBotLogins, capEnabled, auth
  *
  * This is the same scoping contract `_resolveRepos` enforces for polling,
  * expressed as a pure membership check so callers that only have a single
- * candidate repo (e.g. a cross-repo ref parsed out of release-note text,
- * T6/lr-d557's `applyReleaseTransition`) can validate it without listing
- * every repo the config resolves to:
+ * candidate repo (the repo of a published release, or the one named to
+ * `release-notice`) can validate it without listing every repo the config
+ * resolves to:
  *
  *   - `source.repos` is an explicit list (not `['*']`): `repo` must appear in
  *     it verbatim, or as `org/name` once qualified with `source.org` for any
@@ -1330,7 +1433,7 @@ export async function post_comment(config, event, body) {
   });
 
   if (!res.ok) {
-    throw new AdapterError(`post_comment failed: ${res.status} ${res.statusText}`);
+    throw await _apiError(res, 'post_comment');
   }
 
   const data = await res.json();
@@ -1357,9 +1460,10 @@ export async function list_comments(config, event) {
   const token = await _resolve_token(config);
   const url = `${GITHUB_API}/repos/${event.repo}/issues/${event.number}/comments?per_page=100`;
 
-  const result = await _fetchPaginated(url, token, null);
+  // Uncapped: a marker past the cap would be posted a second time.
+  const result = await _fetchPaginated(url, token, null, { stopAt: () => false });
   if (result.status !== 200) {
-    throw new AdapterError(`list_comments failed: ${result.status}`);
+    throw await _apiError(result.res, 'list_comments');
   }
   return result.items;
 }
@@ -1399,7 +1503,7 @@ export async function close_item(config, event) {
   });
 
   if (!res.ok) {
-    throw new AdapterError(`close_item failed: ${res.status} ${res.statusText}`);
+    throw await _apiError(res, 'close_item');
   }
 
   _invalidate_cache(event.repo);
@@ -1439,7 +1543,7 @@ export async function close_item_completed(config, event) {
   });
 
   if (!res.ok) {
-    throw new AdapterError(`close_item_completed failed: ${res.status} ${res.statusText}`);
+    throw await _apiError(res, 'close_item_completed');
   }
 
   _invalidate_cache(event.repo);
@@ -1473,7 +1577,7 @@ export async function request_changes(config, event, body) {
   });
 
   if (!res.ok) {
-    throw new AdapterError(`request_changes failed: ${res.status} ${res.statusText}`);
+    throw await _apiError(res, 'request_changes');
   }
 
   _invalidate_cache(event.repo);
@@ -1506,7 +1610,7 @@ export async function approve_pr(config, event) {
   });
 
   if (!res.ok) {
-    throw new AdapterError(`approve_pr failed: ${res.status} ${res.statusText}`);
+    throw await _apiError(res, 'approve_pr');
   }
 
   _invalidate_cache(event.repo);
@@ -1535,7 +1639,7 @@ export async function get_item_labels(config, event) {
   const res = await _api_fetch(url, { headers: _headers(token) });
 
   if (!res.ok) {
-    throw new AdapterError(`get_item_labels failed: ${res.status} ${res.statusText}`);
+    throw await _apiError(res, 'get_item_labels');
   }
 
   const data = await res.json();
@@ -1565,7 +1669,7 @@ export async function label_item(config, event, labels) {
   });
 
   if (!res.ok) {
-    throw new AdapterError(`label_item failed: ${res.status} ${res.statusText}`);
+    throw await _apiError(res, 'label_item');
   }
 
   _invalidate_cache(event.repo);
@@ -1599,7 +1703,7 @@ export async function unlabel_item(config, event, label) {
   });
 
   if (!res.ok && res.status !== 404) {
-    throw new AdapterError(`unlabel_item failed: ${res.status} ${res.statusText}`);
+    throw await _apiError(res, 'unlabel_item');
   }
 
   _invalidate_cache(event.repo);
@@ -2048,63 +2152,14 @@ export async function get_pr_closing_issues(config, event) {
 
   const token = await _resolve_token(config);
   const [owner, name] = event.repo.split('/');
+  const data = await _graphql(
+    token,
+    CLOSING_ISSUES_QUERY,
+    { owner, name, number: event.number },
+    'get_pr_closing_issues',
+  );
 
-  const res = await _api_fetch(GITHUB_GRAPHQL_API, {
-    method: 'POST',
-    headers: { ..._headers(token), 'Content-Type': 'application/json' },
-    body: JSON.stringify({
-      query: CLOSING_ISSUES_QUERY,
-      variables: { owner, name, number: event.number },
-    }),
-  });
-
-  if (res.status === 401) {
-    throw new AdapterError('GitHub token invalid or missing', 'auth_failure');
-  }
-
-  if (res.status === 403 || res.status === 429) {
-    // GraphQL secondary/primary rate limiting can surface as an HTTP-level
-    // 403/429 (same as REST — see _fetchPaginated's Retry-After branch)
-    // rather than only via the query-level `errors` array below. Surface the
-    // reset/retry hint the same way so callers (the lifecycle poll loop) can
-    // back off instead of retrying immediately next cycle (lr-b3a052).
-    throw new AdapterError(
-      `get_pr_closing_issues rate limited: HTTP ${res.status}${_rateLimitHint(res.headers)}`,
-      'rate_limited',
-    );
-  }
-
-  if (!res.ok) {
-    throw new AdapterError(`get_pr_closing_issues failed: ${res.status} ${res.statusText}`);
-  }
-
-  const data = await res.json();
-
-  // GraphQL returns 200 with an `errors` array on query-level failures
-  // (e.g. bad credentials, or a rate-limit rejection, can surface here
-  // instead of via HTTP status — GitHub's GraphQL endpoint returns 200 with
-  // a RATE_LIMITED-typed error, or a message containing "API rate limit",
-  // when the installation's GraphQL point budget is exhausted).
-  if (Array.isArray(data.errors) && data.errors.length > 0) {
-    const authError = data.errors.find((e) => e.type === 'UNAUTHORIZED' || e.type === 'FORBIDDEN');
-    if (authError) {
-      throw new AdapterError(`GitHub GraphQL auth failure: ${authError.message}`, 'auth_failure');
-    }
-    const rateLimitError = data.errors.find(
-      (e) => e.type === 'RATE_LIMITED' || /rate limit/i.test(e.message ?? ''),
-    );
-    if (rateLimitError) {
-      throw new AdapterError(
-        `get_pr_closing_issues GraphQL rate limit: ${rateLimitError.message}${_rateLimitHint(res.headers)}`,
-        'rate_limited',
-      );
-    }
-    throw new AdapterError(
-      `get_pr_closing_issues GraphQL error: ${data.errors.map((e) => e.message).join('; ')}`,
-    );
-  }
-
-  const nodes = data.data?.repository?.pullRequest?.closingIssuesReferences?.nodes ?? [];
+  const nodes = data?.repository?.pullRequest?.closingIssuesReferences?.nodes ?? [];
   const closingIssues = nodes.map((n) => ({
     owner: n.repository?.owner?.login ?? '',
     repo: n.repository?.name ?? '',
@@ -2117,4 +2172,315 @@ export async function get_pr_closing_issues(config, event) {
   const { crossRepoRefs } = parse_closing_keyword_refs(event.body, event.repo);
 
   return { closingIssues, crossRepoRefs };
+}
+
+// ---------------------------------------------------------------------------
+// The issues of a release (DD-021)
+// ---------------------------------------------------------------------------
+
+/** Commits asked about per GraphQL call. */
+const RELEASE_COMMIT_BATCH = 40;
+
+/** author_association values that carry rights on the repository. */
+const ASSOCIATIONS_WITH_RIGHTS = new Set(['OWNER', 'MEMBER', 'COLLABORATOR']);
+
+const PAGE_INFO = 'pageInfo { hasNextPage endCursor }';
+const CLOSING_ISSUE_FIELDS = 'number url state stateReason repository { nameWithOwner }';
+const RELEASE_PULL_FIELDS = `
+  number merged mergedAt lastEditedAt authorAssociation
+  author { login __typename }
+  repository { nameWithOwner }
+  mergeCommit { oid }
+  closingIssuesReferences(first: 50) { ${PAGE_INFO} nodes { ${CLOSING_ISSUE_FIELDS} } }
+`;
+
+const RELEASE_PULL_FRAGMENT = `
+  fragment pulls on Commit {
+    associatedPullRequests(first: 10) { ${PAGE_INFO} nodes { ${RELEASE_PULL_FIELDS} } }
+  }
+`;
+
+const MORE_COMMIT_PULLS_QUERY = `
+  query($owner: String!, $name: String!, $oid: GitObjectID!, $after: String) {
+    repository(owner: $owner, name: $name) {
+      object(oid: $oid) {
+        ... on Commit {
+          associatedPullRequests(first: 100, after: $after) { ${PAGE_INFO} nodes { ${RELEASE_PULL_FIELDS} } }
+        }
+      }
+    }
+  }
+`;
+
+const MORE_CLOSING_ISSUES_QUERY = `
+  query($owner: String!, $name: String!, $number: Int!, $after: String) {
+    repository(owner: $owner, name: $name) {
+      pullRequest(number: $number) {
+        closingIssuesReferences(first: 100, after: $after) { ${PAGE_INFO} nodes { ${CLOSING_ISSUE_FIELDS} } }
+      }
+    }
+  }
+`;
+
+const PULL_EDITS_QUERY = `
+  query($owner: String!, $name: String!, $number: Int!, $after: String) {
+    repository(owner: $owner, name: $name) {
+      pullRequest(number: $number) {
+        userContentEdits(first: 100, after: $after) { ${PAGE_INFO} nodes { editedAt editor { login } } }
+      }
+    }
+  }
+`;
+
+/** A connection none of which has been read yet, for _allNodes. */
+const UNREAD = { pageInfo: { hasNextPage: true, endCursor: null }, nodes: [] };
+
+/**
+ * Every node of a GraphQL connection: those of the page already read and of
+ * all pages after it.
+ *
+ * @param {string} token
+ * @param {{pageInfo: {hasNextPage: boolean, endCursor: string|null}, nodes: object[]}} first
+ * @param {string} query - takes $after
+ * @param {object} variables
+ * @param {(data: object) => object|undefined} pick - the connection in the answer
+ * @returns {Promise<object[]>}
+ */
+async function _allNodes(token, first, query, variables, pick) {
+  let page = first;
+  const nodes = [...page.nodes];
+  while (page.pageInfo.hasNextPage) {
+    const data = await _graphql(token, query, { ...variables, after: page.pageInfo.endCursor }, 'get_release_issues');
+    page = pick(data);
+    if (!page) {
+      throw new AdapterError('get_release_issues: a page of the answer is missing');
+    }
+    nodes.push(...page.nodes);
+  }
+  return nodes;
+}
+
+function _commitPullsQuery(count) {
+  const indexes = Array.from({ length: count }, (_, i) => i);
+  return `
+    query($owner: String!, $name: String!, ${indexes.map((i) => `$c${i}: GitObjectID!`).join(', ')}) {
+      repository(owner: $owner, name: $name) {
+        ${indexes.map((i) => `c${i}: object(oid: $c${i}) { ...pulls }`).join('\n        ')}
+      }
+    }
+    ${RELEASE_PULL_FRAGMENT}
+  `;
+}
+
+/**
+ * True when a pull request's closing references may stand for something its
+ * author, a person without rights on the repository, wrote after the merge:
+ * that would let anyone have any issue told and closed. Every edit after the
+ * merge is looked at, since a later edit by somebody else leaves his words in
+ * place. An edit whose editor GitHub no longer names counts as his, and so
+ * does an edit history that does not show the edit.
+ */
+async function _editedByOutsiderAfterMerge(token, pull, variables) {
+  const mergedMs = Date.parse(pull.mergedAt);
+  if (
+    pull.author?.__typename === 'Bot' ||
+    ASSOCIATIONS_WITH_RIGHTS.has(pull.authorAssociation) ||
+    !(Date.parse(pull.lastEditedAt) > mergedMs)
+  ) {
+    return false;
+  }
+  const edits = await _allNodes(
+    token,
+    UNREAD,
+    PULL_EDITS_QUERY,
+    { ...variables, number: pull.number },
+    (data) => data?.repository?.pullRequest?.userContentEdits,
+  );
+  const after = edits.filter((edit) => Date.parse(edit.editedAt) > mergedMs);
+  return after.length === 0 || after.some((edit) => !edit.editor?.login || edit.editor.login === pull.author?.login);
+}
+
+/** Every release of a repo. Throws rather than returning a partial or empty list. */
+async function _allReleases(repo, token) {
+  const url = `${GITHUB_API}/repos/${repo}/releases?per_page=100`;
+  const result = await _fetchPaginated(url, token, null, { stopAt: () => false });
+  if (result.status !== 200) {
+    throw await _apiError(result.res, 'list releases');
+  }
+  return result.items;
+}
+
+/** The shas of `base..head`, every page of the compare endpoint. */
+async function _commitsBetween(repo, base, head, token) {
+  const range = `${encodeURIComponent(base)}...${encodeURIComponent(head)}`;
+  const url = `${GITHUB_API}/repos/${repo}/compare/${range}?per_page=100`;
+  const result = await _fetchPaginated(url, token, null, { stopAt: () => false });
+  if (result.status !== 200) {
+    throw await _apiError(result.res, 'compare');
+  }
+  const shas = result.items.flatMap((page) => (page.commits ?? []).map((c) => c.sha));
+  const total = result.items[0]?.total_commits ?? 0;
+  if (shas.length < total) {
+    throw new AdapterError(`compare ${base}...${head} of ${repo} gave ${shas.length} of ${total} commits`);
+  }
+  return shas;
+}
+
+/**
+ * The issues of a release: those of its own repository that a pull request
+ * merged since the release before closes. The release before a prerelease is
+ * the newest published before it of any kind; before a stable release, the
+ * newest stable one. Drafts never count.
+ *
+ * @param {object} config
+ * @param {object} release - Normalized Event (type='release')
+ * @returns {Promise<{
+ *   previous_tag: string|null,
+ *   issues: {repo:string, number:number, url:string, state:string,
+ *            state_reason:string|null, pulls:number[]}[],
+ * }>} previous_tag null (and no issues) when there is no release before
+ * @throws {AdapterError} on any failed read, 'rate_limited' on a rate limit
+ */
+export async function get_release_issues(config, release) {
+  const { repo, metadata } = release;
+  const token = await _resolve_token(config);
+  if (!token) {
+    throw new AdapterError('get_release_issues: no GitHub token configured', 'auth_failure');
+  }
+
+  const publishedMs = Date.parse(metadata.published_at);
+  const previous = (await _allReleases(repo, token))
+    .filter((r) => !r.draft && (metadata.prerelease || !r.prerelease) && Date.parse(r.published_at) < publishedMs)
+    .sort((a, b) => Date.parse(b.published_at) - Date.parse(a.published_at))[0];
+  if (!previous) {
+    return { previous_tag: null, issues: [] };
+  }
+
+  const shas = await _commitsBetween(repo, previous.tag_name, metadata.tag_name, token);
+  const inRange = new Set(shas);
+  const own = repo.toLowerCase();
+  const [owner, name] = repo.split('/');
+  const pulls = new Map();
+
+  for (let i = 0; i < shas.length; i += RELEASE_COMMIT_BATCH) {
+    const batch = shas.slice(i, i + RELEASE_COMMIT_BATCH);
+    const variables = { owner, name, ...Object.fromEntries(batch.map((sha, n) => [`c${n}`, sha])) };
+    const data = await _graphql(token, _commitPullsQuery(batch.length), variables, 'get_release_issues');
+    if (!data?.repository) {
+      throw new AdapterError(`get_release_issues: repository ${repo} could not be read`);
+    }
+    for (const [n, oid] of batch.entries()) {
+      const first = data.repository[`c${n}`]?.associatedPullRequests;
+      if (!first) {
+        throw new AdapterError(`get_release_issues: no answer for commit ${oid} of ${repo}`);
+      }
+      const associated = await _allNodes(
+        token,
+        first,
+        MORE_COMMIT_PULLS_QUERY,
+        { owner, name, oid },
+        (more) => more?.repository?.object?.associatedPullRequests,
+      );
+      for (const pull of associated) {
+        if (pull.merged && pull.repository?.nameWithOwner?.toLowerCase() === own && inRange.has(pull.mergeCommit?.oid)) {
+          pulls.set(pull.number, pull);
+        }
+      }
+    }
+  }
+
+  const issues = new Map();
+  for (const pull of [...pulls.values()].sort((a, b) => a.number - b.number)) {
+    const references = await _allNodes(
+      token,
+      pull.closingIssuesReferences,
+      MORE_CLOSING_ISSUES_QUERY,
+      { owner, name, number: pull.number },
+      (more) => more?.repository?.pullRequest?.closingIssuesReferences,
+    );
+    const closing = references.filter((node) => node.repository?.nameWithOwner?.toLowerCase() === own);
+    if (closing.length === 0) {
+      continue;
+    }
+    if (await _editedByOutsiderAfterMerge(token, pull, { owner, name })) {
+      console.warn(
+        `[github adapter] ${repo}#${pull.number}: text edited after the merge by its author, who has no ` +
+        'rights on the repository; it gives no issue',
+      );
+      continue;
+    }
+    for (const node of closing) {
+      const issue = issues.get(node.number) ?? {
+        repo,
+        number: node.number,
+        url: node.url ?? '',
+        state: String(node.state ?? '').toLowerCase(),
+        state_reason: node.stateReason?.toLowerCase() ?? null,
+        pulls: [],
+      };
+      issue.pulls.push(pull.number);
+      issues.set(node.number, issue);
+    }
+  }
+
+  return { previous_tag: previous.tag_name, issues: [...issues.values()].sort((a, b) => a.number - b.number) };
+}
+
+/**
+ * The published release of a tag.
+ *
+ * @param {object} config
+ * @param {string} repo - "owner/repo"
+ * @param {string} tag
+ * @returns {Promise<object|null>} Normalized Release Event, null when there is none
+ */
+export async function get_release_by_tag(config, repo, tag) {
+  const token = await _resolve_token(config);
+  const url = `${GITHUB_API}/repos/${repo}/releases/tags/${encodeURIComponent(tag)}`;
+  const res = await _api_fetch(url, { headers: _headers(token) });
+  if (res.status === 404) {
+    return null;
+  }
+  if (!res.ok) {
+    throw await _apiError(res, 'get_release_by_tag');
+  }
+  const raw = await res.json();
+  return raw.draft ? null : _normalizeRelease(raw, repo);
+}
+
+// ---------------------------------------------------------------------------
+// Own-comment identity (DD-021)
+// ---------------------------------------------------------------------------
+
+/** @type {Map<string, string>} token -> login, for token (non-App) auth */
+const _ownLogins = new Map();
+
+/**
+ * True when a raw comment object was written by the identity this config posts
+ * with: the configured App, else the account the token belongs to.
+ *
+ * @param {object} config
+ * @param {object} comment - raw comment object from list_comments
+ * @returns {Promise<boolean>}
+ */
+export async function is_own_comment(config, comment) {
+  const appId = config.source?.github_app_id;
+  if (appId) {
+    // performed_via_github_app is also set when a person acts through an App,
+    // so the author must be the App's bot account.
+    const app = comment.performed_via_github_app;
+    return comment.user?.type === 'Bot' && [app?.id, app?.client_id].some((id) => id !== undefined && String(id) === String(appId));
+  }
+
+  const token = await _resolve_token(config);
+  let login = _ownLogins.get(token);
+  if (login === undefined) {
+    const res = await _api_fetch(`${GITHUB_API}/user`, { headers: _headers(token) });
+    if (!res.ok) {
+      throw await _apiError(res, 'is_own_comment');
+    }
+    login = (await res.json()).login;
+    _ownLogins.set(token, login);
+  }
+  return comment.user?.login === login;
 }

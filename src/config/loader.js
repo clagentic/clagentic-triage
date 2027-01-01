@@ -15,6 +15,8 @@ import { existsSync } from 'fs';
 import { join } from 'path';
 import { homedir } from 'os';
 
+import { DEFAULT_PRERELEASE_TEMPLATE, DEFAULT_RELEASE_TEMPLATE } from '../release_notify.js';
+
 export class ConfigError extends Error {
   constructor(message) {
     super(message);
@@ -148,11 +150,12 @@ function defaults() {
       bind: '127.0.0.1',
       path: '/status-hook',
     },
-    // T3 (lr-f848): closed-loop release notice — comment template posted (plus
-    // the `released` status/* label applied) when a dispatched task ships.
-    // See src/release_notify.js.
+    // The release notice (src/release_notify.js). comment_template answers the
+    // status hook; the other two are what the issues of a release are told.
     release_notify: {
       comment_template: 'Shipped in {version}: {task_url}',
+      prerelease_template: DEFAULT_PRERELEASE_TEMPLATE,
+      release_template: DEFAULT_RELEASE_TEMPLATE,
     },
     notifications: {
       webhooks: [],
@@ -180,6 +183,7 @@ function defaults() {
         'in-progress',
         'in-review',
         'awaiting-release',
+        'in-beta',
         'released',
       ],
       not_planned_values: ['wontfix', 'duplicate', 'invalid'],

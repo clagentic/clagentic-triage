@@ -34,7 +34,7 @@ function makeConfig(overrides = {}) {
     status_hooks: { secret: 'hook-secret', path: '/status-hook', ...(overrides.status_hooks ?? {}) },
     labels: {
       status_namespace: 'status',
-      status_values: ['needs-triage', 'awaiting-release', 'released'],
+      status_values: ['needs-triage', 'awaiting-release', 'in-beta', 'released'],
       not_planned_values: ['wontfix', 'duplicate', 'invalid'],
       axes: { kind: [], priority: [], area: [] },
     },
@@ -50,6 +50,7 @@ function makeFakeAdapter() {
     state,
     adapter: {
       async list_comments() { return state.comments; },
+      async is_own_comment() { return true; },
       async post_comment(_c, _e, body) {
         state.postCommentCalls += 1;
         state.comments.push({ body });
@@ -181,6 +182,29 @@ describe('status-hook server — HTTP', () => {
       await closeServer(server);
     }
   });
+
+  const PRERELEASE = [
+    ['prerelease true comments and sets in-beta', { prerelease: true }, 200, 1, ['status/in-beta']],
+    ['without the field it comments and labels as before', {}, 200, 1, ['status/released']],
+    ['a prerelease that is not a boolean is refused', { prerelease: 'false' }, 400, 0, ['status/awaiting-release']],
+  ];
+  for (const [title, extra, expected, comments, labels] of PRERELEASE) {
+    it(title, async () => {
+      const config = makeConfig();
+      const { adapter, state } = makeFakeAdapter();
+      await recordTask(config, { dispatcher: 'lore', task_id: 't1', repo: 'owner/repo', number: 1 });
+      const { server, port } = await startServer(config, adapter);
+      try {
+        const payload = JSON.stringify({ task_id: 't1', status: 'shipped', version: '1.0.0', ...extra });
+        const { status } = await post(port, '/status-hook', payload, {
+          'x-clagentic-signature': sign(config.status_hooks.secret, payload),
+        });
+        assert.deepEqual([status, state.comments.length, state.labels], [expected, comments, labels]);
+      } finally {
+        await closeServer(server);
+      }
+    });
+  }
 
   describe('acceptance case: lr-a68f / console#263', () => {
     it('fires the shipped hook -> post_comment + released label land; re-run is a no-op', async () => {

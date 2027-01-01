@@ -144,7 +144,7 @@ describe('applyPrOpenedTransition', () => {
   });
 
   it('never regresses an issue already in-review, awaiting-release, or released', async () => {
-    for (const laterStatus of ['status/in-review', 'status/awaiting-release', 'status/released']) {
+    for (const laterStatus of ['status/in-review', 'status/awaiting-release', 'status/in-beta', 'status/released']) {
       const config = makeConfig();
       const { adapter, state } = makeFakeAdapter({
         initialLabels: { 'owner/repo#42': [laterStatus] },
@@ -211,7 +211,7 @@ describe('applyPrReadyForReviewTransition', () => {
   });
 
   it('never regresses an issue already awaiting-release or released', async () => {
-    for (const laterStatus of ['status/awaiting-release', 'status/released']) {
+    for (const laterStatus of ['status/awaiting-release', 'status/in-beta', 'status/released']) {
       const config = makeConfig();
       const { adapter, state } = makeFakeAdapter({
         initialLabels: { 'owner/repo#42': [laterStatus] },

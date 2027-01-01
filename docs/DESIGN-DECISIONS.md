@@ -396,7 +396,7 @@ so it can be routed to a cheap model independently of the main assessment model.
 
 **Decision:** Labels are namespaced (`<axis>/<value>`). `status/*` is the SINGLE lifecycle-state
 axis (`needs-triage`, `accepted`, `needs-info`, `blocked`, `in-progress`, `in-review`,
-`awaiting-release`, `released`). Terminal "not planned" closures use a separate, unnamespaced set
+`awaiting-release`, `in-beta` (DD-021), `released`). Terminal "not planned" closures use a separate, unnamespaced set
 (`wontfix`, `duplicate`, `invalid`) rather than status values, since they close the item instead
 of describing an in-flight state. `kind/*`, `priority/*`, and `area/*` are orthogonal axes — they
 describe the item, not its lifecycle state — and must never be folded into `status/*`. The entire
@@ -564,6 +564,10 @@ new App, gatekeeper, or "releaser" role. Issue bookkeeping remains triage's own 
 ---
 
 ## DD-014: PR-merge and release/tag events are deterministic lifecycle transitions, routed outside the LLM-assessment pipeline
+
+**Replaced in part by DD-021:** a release's issues no longer come from closing keywords in
+its notes, and the release step now comments. What this entry says about the release body,
+cross-repository references and their scope check is history.
 
 **Decision:** Triage ingests two new GitHub event classes — `pull_request` merged to the
 default branch, and `release` publish — but neither ever reaches `enrich`/`assess`
@@ -842,8 +846,8 @@ flow" layer of the lifecycle-engine plan (tome #670):
 - **Both transitions refuse to regress an issue past a later status.** `_applyLinkedIssueStatus`
   (the shared implementation both `applyPrOpenedTransition`/`applyPrReadyForReviewTransition`
   delegate to) fetches the target issue's live labels and skips the label-apply if a "later"
-  status (`in-review`/`awaiting-release`/`released` for the in-progress transition;
-  `awaiting-release`/`released` for the in-review transition) is already present. Without this
+  status (`in-review`/`awaiting-release`/`in-beta`/`released` for the in-progress transition;
+  `awaiting-release`/`in-beta`/`released` for the in-review transition) is already present. Without this
   guard, a poll cycle re-observing a PR that has already advanced past review (e.g. re-opened
   after being merged and reverted) could regress the issue's status backward — a correctness
   bug the merge/release transitions do not have to worry about because they only ever move
@@ -1122,7 +1126,7 @@ the `noRegress` values. It uses the adapter interface only (`get_item_labels`, `
 
 **Accepted step:** independent of `config.auto_label` (it is a lifecycle fact, like needs-info,
 not an intake suggestion). The value is the named constant `ACCEPTED_STATUS_VALUE`. Its no-regress
-list is `in-progress`, `in-review`, `awaiting-release`, `released`; `needs-info` and `blocked` are
+list is `in-progress`, `in-review`, `awaiting-release`, `in-beta`, `released`; `needs-info` and `blocked` are
 replaced by `accepted`. When the configured `labels.status_values` lacks `accepted`, the step
 skips with one warning and never throws.
 
@@ -1187,3 +1191,47 @@ is no longer listed keeps waiting. A retry happens only on the poll path.
 
 **What this does NOT change:** entries queued before this marker are never retried (use
 `retriage`), and `approve`, `override` and `reject` behave as before.
+
+---
+
+## DD-021: A release tells the issues of its pull requests
+
+**Decision:** The issues of a release are those that the pull requests merged into it
+close, not those its notes name. Triage comments on each: at a prerelease that the change
+can be tried, at a stable release that it is released. A prerelease applies `in-beta`;
+only a stable release applies `released` and closes. This replaces the release-body part of DD-014.
+
+**Rationale:**
+- Release notes are generated from commit messages. They name numbers that no pull
+  request closes, and a form of link the parser did not read. Reading them better would
+  label and close unrelated issues.
+- `closingIssuesReferences` is read as it stands at the release, so a link added after
+  the merge counts. An author without rights on the repository could otherwise have any
+  issue told and closed by editing their merged pull request, so any such edit after
+  the merge drops that pull request. All edits are looked at: a later edit by somebody
+  else leaves the author's words in place. Pull requests of a commit, closing issues
+  and edits are read to their last page, and a commit without an answer is an error.
+- An issue is not closed over the word of a person who wrote after the prerelease
+  notice; it is told and labelled, and stays open to be looked at.
+- A prerelease is not a release for the person waiting, so the issue stays open and gets
+  its own value, `in-beta`, between `awaiting-release` and `released`. Issues are found
+  by the pull requests of a release, never by that label.
+- The marker that prevents a second comment counts only in a comment of triage's own
+  identity, so nobody else can suppress a notice; an adapter that cannot tell its own
+  comments posts none. The marker names the kind, since one tag can be a prerelease and
+  later a stable release.
+- Releases already in the lifecycle record stay done, whatever the entry holds. None of
+  them speaks, also not when a retried merge routes later releases again.
+
+**What goes with it:** references from release notes to another repository, and routing a
+release again after its notes are edited.
+
+**Known limits:**
+- The release before is found by date of publication, not by version number. A repository
+  that releases several lines side by side can name an issue late, or twice under two
+  versions.
+- A prerelease later turned into a stable release is already in the record and is not told
+  again by the sweep; `release-notice` does it.
+- `release-notice` run while the service routes the same release is not serialized
+  against it.
+

@@ -1603,7 +1603,7 @@ const ACCEPTED_ROWS = [
     name: 'no dispatcher configured applies no status (AC3)',
     dispatchers: [],
   },
-  ...['in-progress', 'in-review', 'awaiting-release', 'released'].map((later) => ({
+  ...['in-progress', 'in-review', 'awaiting-release', 'in-beta', 'released'].map((later) => ({
     name: `an issue carrying status/${later} keeps it (AC4)`,
     dispatchers: TRACKER, current: [`status/${later}`],
   })),
