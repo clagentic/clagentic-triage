@@ -58,6 +58,12 @@ function snapshot(...paths) {
   return out;
 }
 
+/** Names the history holds and the present tree no longer does. */
+const GONE = ['-dash', 'docs/a b.md', 'docs/line\nbreak'];
+
+/** Every entry below `path`, with what a removal or a change of it would alter. */
+const listing = (path) => run('find', [path, '-printf', '%p %y %U %G %m %s %l\\0']).stdout.split('\0').sort();
+
 describe('deploy/install.sh — code folder and data folder', { skip }, () => {
   let work;
   let upstream;
@@ -66,12 +72,16 @@ describe('deploy/install.sh — code folder and data folder', { skip }, () => {
     work = realpathSync(mkdtempSync(join(tmpdir(), 'triage-folders-')));
     chmodSync(work, 0o755);
     upstream = join(work, 'upstream');
-    for (const part of ['src', 'deploy', 'package.json', 'package-lock.json']) {
+    const parts = ['src', 'deploy', 'docs', 'package.json', 'package-lock.json'];
+    for (const part of parts) {
       cpSync(join(REPO_ROOT, part), join(upstream, part), { recursive: true });
     }
     run('git', ['init', '-q', '-b', 'main', upstream]);
-    git(upstream, 'add', 'src', 'deploy', 'package.json', 'package-lock.json');
+    for (const name of GONE) write(join(upstream, name), 'gone\n');
+    git(upstream, 'add', '--', ...parts, ...GONE);
     git(upstream, 'commit', '-q', '-m', 'init');
+    git(upstream, 'rm', '-q', '--', ...GONE);
+    git(upstream, 'commit', '-q', '-m', 'drop');
   });
 
   after(() => rmSync(work, { recursive: true, force: true }));
@@ -92,6 +102,7 @@ describe('deploy/install.sh — code folder and data folder', { skip }, () => {
     const h = {
       root,
       env,
+      stubs: join(root, 'stubs'),
       code: env.CLAGENTIC_TRIAGE_CODE_DIR,
       data: env.CLAGENTIC_TRIAGE_INSTALL_DIR,
       unit: join(env.CLAGENTIC_TRIAGE_SYSTEMD_UNIT_DIR, 'triage-test.service'),
@@ -99,8 +110,8 @@ describe('deploy/install.sh — code folder and data folder', { skip }, () => {
       calls: join(root, 'calls.log'),
       npmFails: join(root, 'npm-fails'),
     };
-    const stubs = join(root, 'stubs');
-    const logged = (tool, rest) => write(join(stubs, tool), `#!/bin/sh\necho "${tool} $*" >> "${h.calls}"\n${rest}\n`, 0o755);
+    const { stubs } = h;
+    const logged = (tool, rest) => write(join(stubs, tool),`#!/bin/sh\necho "${tool} $*" >> "${h.calls}"\n${rest}\n`, 0o755);
     logged('systemctl', '[ "$1" != show ] || echo loaded');
     logged('npm', `[ ! -e "${h.npmFails}" ]`);
     logged('useradd', '');
@@ -159,12 +170,17 @@ describe('deploy/install.sh — code folder and data folder', { skip }, () => {
     write(join(h.data, '.triage', 'lifecycle-state.json'), '{}\n', 0o640);
     write(join(h.data, 'app.pem'), 'not a key\n', 0o600);
     write(join(h.data, 'triage.config.json'), JSON.stringify({ pending_queue: queue }), 0o640);
+    // A lock of a process that is gone, and what a broken-off rewrite leaves.
+    write(`${queue}.lock`, JSON.stringify({ pid: 999999999, acquired_at: '2027-01-01T00:00:00Z' }), 0o600);
+    write(`${queue}.123.0123abcd.tmp`, '', 0o600);
+    // What that version made itself, and files only the history names.
+    for (const name of ['.npm-cache/entry', 'node_modules/dep/index.js', 'deploy/clagentic-triage-run', ...GONE]) {
+      write(join(h.data, name), 'old\n');
+    }
     assert.equal(run('chown', ['-R', `${SERVICE.user}:${SERVICE.group}`, h.data]).status, 0);
-    const kept = () => snapshot(
-      queue, join(h.data, '.triage'), join(h.data, 'app.pem'), join(h.data, 'triage.config.json'),
-      h.env.CLAGENTIC_TRIAGE_ENV_FILE,
-    );
-    return { queue, kept, traces: () => readdirSync(trace).filter((f) => !f.startsWith('run-')) };
+    const data = ['.triage', 'app.pem', 'my-queue.jsonl', 'my-queue.jsonl.123.0123abcd.tmp', 'my-queue.jsonl.lock', 'triage.config.json'];
+    const kept = () => snapshot(...data.map((name) => join(h.data, name)), h.env.CLAGENTIC_TRIAGE_ENV_FILE);
+    return { queue, data, kept, traces: () => readdirSync(trace).filter((f) => !f.startsWith('run-')) };
   }
 
   it('AC1 AC2 AC3 AC4 AC7: over a single-folder install, installs from the remote and leaves the data as it was', () => {
@@ -179,8 +195,15 @@ describe('deploy/install.sh — code folder and data folder', { skip }, () => {
     assert.doesNotMatch(unit + wrapper + command, /OLD-FOLDER/);
     assert.ok(wrapper.includes(`${h.code}/src/cli.js watch`), wrapper);
     assert.ok(command.includes(`CODE_DIR=${h.code}\n`), command);
-    assert.equal(log.split('\n').filter((l) => l.includes('no longer used')).length, 1);
-    assert.match(readFileSync(join(h.data, 'src', 'cli.js'), 'utf8'), /OLD-FOLDER/);
+    // Only the data is left, and each removed name was logged after the start.
+    assert.deepEqual(readdirSync(h.data).sort(), old.data);
+    const lines = log.split('\n');
+    const at = (text) => lines.findIndex((l) => l.endsWith(`] ${text}`));
+    const started = lines.findIndex((l) => l.includes('] active after '));
+    for (const name of ['.git', '.installed-sha', '.npm-cache', 'node_modules', 'deploy', 'src', 'package.json', '-dash']) {
+      assert.ok(at(`removing ${name}`) > started && started >= 0, `${name}\n${log}`);
+    }
+    assert.ok(at('old program files removed') > at('removing .git'), log);
     assert.equal(h.restarts(), 1);
     assert.deepEqual(old.kept(), before);
 
@@ -216,6 +239,111 @@ describe('deploy/install.sh — code folder and data folder', { skip }, () => {
     h.installed();
     assert.equal(h.restarts(), 3);
     assert.deepEqual(h.rendered(), rendered);
+  });
+
+  /** An old single folder with one thing changed: nothing in it may be removed. */
+  const add = (name, make = (path) => write(path, 'mine\n')) => (h) => {
+    oldInstall(h);
+    make(join(h.data, name));
+  };
+  const without = (...names) => (h) => {
+    oldInstall(h);
+    for (const name of names) rmSync(join(h.data, name), { recursive: true });
+  };
+  const STAYS = [
+    { name: 'an unknown file at its top', change: add('notes.txt'), says: 'notes.txt' },
+    { name: 'an unknown file in deploy/', change: add('deploy/local.env'), says: 'deploy/local.env' },
+    { name: 'an unknown empty folder in src/', change: add('src/mine', (p) => mkdirSync(p)), says: 'src/mine' },
+    { name: 'an unknown link in docs/', change: add('docs/mine', (p) => symlinkSync('/', p)), says: 'docs/mine' },
+    { name: 'an unknown name with a space', change: add('my notes'), says: 'my\\ notes' },
+    { name: 'an unknown name with a leading dash', change: add('-rf'), says: '-rf' },
+    { name: 'an unknown name with a line break', change: add('docs/two\nlines'), says: "$'docs/two\\nlines'" },
+    {
+      name: 'a folder the service\'s user cannot look into',
+      change: (h) => {
+        oldInstall(h);
+        mkdirSync(join(h.data, 'src', 'locked'), { mode: 0o700 });
+      },
+      log: /could not look through all of .*no old program file is removed/,
+    },
+    { name: 'no .git', change: without('.git') },
+    { name: 'no .installed-sha', change: without('.installed-sha') },
+    { name: 'only data', change: without('.git', '.installed-sha', '.npm-cache', 'node_modules', 'deploy', 'src', 'docs') },
+    {
+      name: 'a service that does not become active',
+      change: (h) => {
+        oldInstall(h);
+        write(join(h.stubs, 'systemctl'), '#!/bin/sh\n[ "$1" != is-active ]\n', 0o755);
+        write(join(h.stubs, 'sleep'), '#!/bin/sh\n', 0o755);
+      },
+    },
+    {
+      name: 'CLAGENTIC_TRIAGE_SKIP_SYSTEMD=1',
+      change: (h) => {
+        oldInstall(h);
+        return { CLAGENTIC_TRIAGE_SKIP_SYSTEMD: '1' };
+      },
+    },
+    {
+      name: 'a run that skips',
+      change: (h) => {
+        oldInstall(h);
+        h.installed();
+        mkdirSync(join(h.data, '.git'));
+        write(join(h.data, '.installed-sha'), 'old\n');
+      },
+      log: /\] skip /,
+    },
+  ];
+  for (const [index, row] of STAYS.entries()) {
+    it(`old program files stay with ${row.name}`, () => {
+      const h = host(`stays-${index}`);
+      const extra = row.change(h) ?? {};
+      const before = listing(h.data);
+
+      const log = h.installed(extra);
+
+      assert.deepEqual(listing(h.data), before);
+      assert.doesNotMatch(log, /\] removing /);
+      if (row.says) {
+        assert.match(log, /none is removed/);
+        assert.ok(log.split('\n').some((l) => l.endsWith(`]   ${row.says}`)), log);
+      } else if (row.log) {
+        assert.match(log, row.log);
+      } else {
+        assert.doesNotMatch(log, /program file/);
+      }
+    });
+  }
+
+  it('a link in place of a program folder is removed and what it leads to is not touched', () => {
+    const h = host('linked-src');
+    oldInstall(h);
+    const outside = join(h.root, 'outside');
+    write(join(outside, 'cli.js'), 'outside\n');
+    assert.equal(run('chown', ['-R', `${SERVICE.user}:${SERVICE.group}`, outside]).status, 0);
+    const before = listing(outside);
+    rmSync(join(h.data, 'src'), { recursive: true });
+    symlinkSync(outside, join(h.data, 'src'));
+
+    assert.match(h.installed(), /old program files removed/);
+
+    assert.equal(existsSync(join(h.data, 'src')), false);
+    assert.deepEqual(listing(outside), before);
+  });
+
+  it('a file the service\'s user cannot remove leaves the removal to the next install', () => {
+    const h = host('cannot-remove');
+    oldInstall(h);
+    chownSync(join(h.data, 'docs'), 0, 0);
+
+    assert.match(h.installed(), /is not complete; the next install tries again/);
+    for (const name of ['.git', '.installed-sha', 'docs']) assert.ok(existsSync(join(h.data, name)), name);
+
+    chownSync(join(h.data, 'docs'), SERVICE.uid, SERVICE.gid);
+    newCommit();
+    assert.match(h.installed(), /old program files removed/);
+    assert.equal(existsSync(join(h.data, '.git')), false);
   });
 
   function inSticky(h, ...below) {

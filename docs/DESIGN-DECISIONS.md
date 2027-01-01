@@ -1286,7 +1286,9 @@ service's user. The unit starts everything as the service's user.
 - The checkout is updated in place. A run that fails at the dependency step leaves the
   running process alone, but the code folder then holds the new source without its
   complete `node_modules` until a run completes.
-- Old program files stay in the data folder until they are deleted by hand.
+- The installer removes the program files a single-folder version left in the data folder
+  only when every entry there is data or a path of the repository's history; one other
+  entry keeps them all until it is moved.
 
 ## DD-024: A release notice answers the entries that waited before it
 

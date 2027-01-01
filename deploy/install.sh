@@ -11,7 +11,9 @@
 #                installing user.
 #   INSTALL_DIR  the service's data: its working directory, the config file,
 #                the queue and .triage/. Belongs to the service's user. No git
-#                command runs there and nothing in it is read or executed.
+#                command runs there and no file in it is read or executed. The
+#                last step removes the program files an earlier version of this
+#                script left there, as the service's user.
 #
 # Gate logic:
 #   Compare the installed checkout's HEAD commit (after git sync) against
@@ -356,6 +358,116 @@ _check_code_dir() {
 _check_code_dir
 
 # ---------------------------------------------------------------------------
+# The program files an earlier version left in the data folder. A program file
+# is a path the history of the code folder's checkout holds, or one of the names
+# that version made itself. Data stays. Anything else, at any depth, and
+# nothing is removed.
+#
+# _sort_and_remove_old_files runs as the service's user: $1 = data folder,
+# standard input = the paths of the history, NUL separated. Names are only ever
+# handed on as arguments or through a pipe, and a link is never followed.
+# ---------------------------------------------------------------------------
+_sort_and_remove_old_files() {
+    local -A _known=()
+    local -a _remove=() _unknown=()
+    local _kind _path _top _is_program
+
+    while IFS= read -r -d '' _path; do
+        [ -n "${_path}" ] || continue
+        _known["file:${_path}"]=1
+        while [[ "${_path}" == */* ]]; do
+            _path="${_path%/*}"
+            _known["folder:${_path}"]=1
+        done
+    done
+
+    cd -- "$1" || return 1
+    while IFS= read -r -d '' _kind && IFS= read -r -d '' _path; do
+        _path="${_path#./}"
+        _top="${_path%%/*}"
+        # Data is decided first: a name that is data stays, whatever the
+        # history holds.
+        case "${_top}" in
+            .triage | triage.config.json | *.pem | *.jsonl | *.jsonl.lock) continue ;;
+        esac
+        [[ "${_top}" =~ \.jsonl\.[0-9]+\.[0-9a-f]{8}\.tmp$ ]] && continue
+
+        _is_program=""
+        case "${_path}" in
+            .git | .installed-sha | .npm-cache | node_modules) _is_program=1 ;;
+            deploy/clagentic-triage-run) [[ "${_kind}" == [fl] ]] && _is_program=1 ;;
+            *)
+                case "${_kind}" in
+                    f) _is_program="${_known["file:${_path}"]:-}" ;;
+                    d) _is_program="${_known["folder:${_path}"]:-}" ;;
+                    l) _is_program="${_known["file:${_path}"]:-}${_known["folder:${_path}"]:-}" ;;
+                esac
+                ;;
+        esac
+        if [ -z "${_is_program}" ]; then
+            _unknown+=("${_path}")
+        elif [ "${_path}" = "${_top}" ]; then
+            _remove+=("./${_path}")
+        fi
+    done < <(find . -mindepth 1 \
+        \( -path ./.git -o -path ./.npm-cache -o -path ./node_modules -o -path ./.triage \) \
+        -prune -printf '%y\0%p\0' -o -printf '%y\0%p\0')
+    # A folder that could not be looked into may hold anything.
+    if ! wait "$!"; then
+        _log "could not look through all of $1; no old program file is removed"
+        return 1
+    fi
+
+    if [ "${#_unknown[@]}" -gt 0 ]; then
+        _log "the program files in $1 are unused, but none is removed: these are neither program files nor data:"
+        for _path in "${_unknown[@]:0:10}"; do
+            _log "  $(printf '%q' "${_path}")"
+        done
+        [ "${#_unknown[@]}" -le 10 ] || _log "  and $(( ${#_unknown[@]} - 10 )) more"
+        _log "move them elsewhere and run the installer with CLAGENTIC_TRIAGE_FORCE_UPDATE=1, or delete the program files by hand (see docs/DEPLOY.md)"
+        return 0
+    fi
+
+    _log "removing the unused program files of an earlier version from $1"
+    local -a _first=()
+    for _path in "${_remove[@]}"; do
+        _log "removing $(printf '%q' "${_path#./}")"
+        case "${_path}" in
+            ./.git | ./.installed-sha) ;;
+            *) _first+=("${_path}") ;;
+        esac
+    done
+    # .git and .installed-sha go last: while both are there, the next install
+    # comes back here.
+    rm -rf --one-file-system -- "${_first[@]}" \
+        && rm -rf --one-file-system -- ./.git \
+        && rm -f -- ./.installed-sha \
+        || return 1
+    _log "old program files removed"
+}
+
+# Only an earlier version left both .git and .installed-sha in the data folder.
+# Never fails the install.
+_remove_old_program_files() {
+    local _history
+
+    [ -d "${INSTALL_DIR}/.git" ] && [ ! -L "${INSTALL_DIR}/.git" ] \
+        && [ -f "${INSTALL_DIR}/.installed-sha" ] && [ ! -L "${INSTALL_DIR}/.installed-sha" ] \
+        || return 0
+
+    _history="$(mktemp "${TMPDIR:-/tmp}/clagentic-triage-history.XXXXXX")"
+    if ! git -C "${CODE_DIR}" log -m --no-renames --name-only --pretty=format: -z HEAD > "${_history}"; then
+        _log "cannot read the history of ${CODE_DIR}; no old program file is removed"
+    elif ! setpriv "--reuid=${RUN_USER}" "--regid=${RUN_GROUP}" --init-groups -- \
+        env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin LC_ALL=C \
+        bash --norc --noprofile -c "$(declare -f _log _sort_and_remove_old_files); _sort_and_remove_old_files \"\$1\"" \
+        bash "${INSTALL_DIR}" < "${_history}"; then
+        _log "the removal of the old program files in ${INSTALL_DIR} is not complete; the next install tries again"
+    fi
+    rm -f -- "${_history}"
+}
+
+# ---------------------------------------------------------------------------
 # Shell-level mutex — prevent concurrent install/update runs racing on the
 # same host (e.g. another install or update).
 # ---------------------------------------------------------------------------
@@ -475,10 +587,6 @@ if [ "${SKIP_SYSTEMD}" != "1" ]; then
     # -h, and no trailing slash: a link here is never followed.
     chown -h "${RUN_USER}:${RUN_GROUP}" "${INSTALL_DIR%"${INSTALL_DIR##*[!/]}"}"
 fi
-if [ -e "${INSTALL_DIR}/.git" ]; then
-    _log "the program files in ${INSTALL_DIR} are no longer used and may be deleted (see docs/DEPLOY.md)"
-fi
-
 _render_files "${RUN_WRAPPER_PATH}" "${UNIT_PATH}" "${COMMAND_PATH}"
 
 if [ "${SKIP_SYSTEMD}" = "1" ]; then
@@ -546,3 +654,11 @@ fi
 
 echo "${REPO_SHA}" > "${_installed_sha_file}"
 _log "install complete — source_commit=${REPO_SHA}"
+
+# ---------------------------------------------------------------------------
+# Step 4 — only once the service is seen active on the program in the code
+# folder.
+# ---------------------------------------------------------------------------
+if [ "${SKIP_SYSTEMD}" != "1" ] && [ "${_active}" = "1" ]; then
+    _remove_old_program_files
+fi
