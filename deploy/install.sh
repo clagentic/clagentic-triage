@@ -219,10 +219,14 @@ _install_command() {
 }
 
 # ---------------------------------------------------------------------------
-# _check_code_dir — the code folder belongs to the installing user. It must be
-# apart from the data folder, and neither it nor a folder above it may belong
-# to the service's user or be writable by that user or its group. A folder
-# above it with the sticky bit is fine. Checked before anything is changed.
+# _check_code_dir — the code folder belongs to the installing user. It and the
+# data folder are apart: neither is the other nor lies in it. Neither it nor a
+# folder above it may belong to the service's user or be writable by that user,
+# its group or everybody. One exception: a folder with the sticky bit further
+# up is fine when the next folder below it on the path exists already (and, by
+# the check of that folder, does not belong to the service's user). The folder
+# that directly holds the code folder and the lock file has no exception.
+# Checked before anything is changed.
 # ---------------------------------------------------------------------------
 _reject_code_dir() {
     _log "FATAL: cannot use the code folder ${CODE_DIR}: $1. Set CLAGENTIC_TRIAGE_CODE_DIR to another folder."
@@ -230,11 +234,14 @@ _reject_code_dir() {
 }
 
 _check_code_dir() {
-    local _data _uid _gids _dir _stat _owner _group _mode
+    local _data _uid _gids _dir _below _stat _owner _group _mode _sticky_above
 
     _data="$(realpath -m -- "${INSTALL_DIR}")"
-    case "${CODE_DIR}/" in
-        "${_data}/"*) _reject_code_dir "it is the data folder ${INSTALL_DIR} or lies in it" ;;
+    case "${CODE_DIR%/}/" in
+        "${_data%/}/"*) _reject_code_dir "it is the data folder ${INSTALL_DIR} or lies in it" ;;
+    esac
+    case "${_data%/}/" in
+        "${CODE_DIR%/}/"*) _reject_code_dir "the data folder ${INSTALL_DIR} lies in it" ;;
     esac
 
     # Both are empty for an account that is not made yet.
@@ -242,6 +249,7 @@ _check_code_dir() {
     _gids=" $( { getent group "${RUN_GROUP}" | cut -d: -f3; id -G "${RUN_USER}"; } 2>/dev/null | tr '\n' ' ' || true) "
 
     _dir="${CODE_DIR}"
+    _below=""
     while :; do
         if [ -e "${_dir}" ]; then
             _stat="$(stat -c '%u %g %a' -- "${_dir}")"
@@ -249,7 +257,12 @@ _check_code_dir() {
             if [ "${_owner}" = "${_uid}" ]; then
                 _reject_code_dir "${_dir} belongs to the service's user ${RUN_USER}"
             fi
-            if [ "${_dir}" = "${CODE_DIR}" ] || (( ! (8#${_mode} & 01000) )); then
+            _sticky_above=0
+            if (( 8#${_mode} & 01000 )) && [ -n "${_below}" ] \
+                && [ "${_below}" != "${CODE_DIR}" ] && [ -e "${_below}" ]; then
+                _sticky_above=1
+            fi
+            if [ "${_sticky_above}" = "0" ]; then
                 if (( 8#${_mode} & 2 )) \
                     || { (( 8#${_mode} & 020 )) && [[ "${_gids}" == *" ${_group} "* ]]; }; then
                     _reject_code_dir "${_dir} is writable by the service's user or its group"
@@ -257,6 +270,7 @@ _check_code_dir() {
             fi
         fi
         [ "${_dir}" = "/" ] && break
+        _below="${_dir}"
         _dir="$(dirname "${_dir}")"
     done
 }
@@ -265,7 +279,7 @@ _check_code_dir
 
 # ---------------------------------------------------------------------------
 # Shell-level mutex — prevent concurrent install/update runs racing on the
-# same host (e.g. two NAOMI post-merge invocations overlapping).
+# same host (e.g. another install or update).
 # ---------------------------------------------------------------------------
 _LOCK_FILE="${CODE_DIR}.lock"
 mkdir -p "$(dirname "${CODE_DIR}")"

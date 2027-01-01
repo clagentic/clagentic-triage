@@ -137,7 +137,7 @@ describe('deploy/install.sh — code folder and data folder', { skip }, () => {
   function oldInstall(h) {
     const trace = join(h.root, 'traces');
     mkdirSync(trace);
-    chmodSync(trace, 0o777);
+    chownSync(trace, SERVICE.uid, SERVICE.gid);
     assert.equal(run('git', ['clone', '-q', upstream, h.data]).status, 0);
     const leaves = (name) => write(join(trace, `run-${name}`), `#!/bin/sh\ntouch "${join(trace, name)}"\n`, 0o755);
     for (const name of ['fsmonitor', 'ssh']) leaves(name);
@@ -218,9 +218,19 @@ describe('deploy/install.sh — code folder and data folder', { skip }, () => {
     assert.deepEqual(h.rendered(), rendered);
   });
 
+  function inSticky(h, ...below) {
+    const shared = join(h.root, 'shared');
+    mkdirSync(shared);
+    chmodSync(shared, 0o1777);
+    return { CLAGENTIC_TRIAGE_CODE_DIR: join(shared, ...below) };
+  }
+
   const REJECTED = [
     { name: 'lies in the data folder', set: (h) => ({ CLAGENTIC_TRIAGE_CODE_DIR: join(h.data, 'code') }) },
     { name: 'is the data folder', set: (h) => ({ CLAGENTIC_TRIAGE_CODE_DIR: h.data }) },
+    { name: 'holds the data folder', set: (h) => ({ CLAGENTIC_TRIAGE_CODE_DIR: dirname(h.data) }) },
+    { name: 'lies directly in a sticky folder that everybody can write', set: (h) => inSticky(h, 'code') },
+    { name: 'has such a sticky folder further up and the next folder missing', set: (h) => inSticky(h, 'absent', 'code') },
     {
       name: 'belongs to the service\'s user',
       set: (h) => {
