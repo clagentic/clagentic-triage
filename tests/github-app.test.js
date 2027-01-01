@@ -6,7 +6,7 @@
  *   - Error handling: non-200 response throws with status in message
  */
 
-import { describe, it, before, after } from 'node:test';
+import { describe, it, beforeEach, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { generateKeyPairSync } from 'node:crypto';
 
@@ -43,7 +43,8 @@ function restore_fetch() {
 // Import under test (after key is ready)
 // ---------------------------------------------------------------------------
 
-const { mint_installation_token } = await import('../src/adapters/github_app.js');
+const { mint_installation_token, reset_installation_token_cache } = await import('../src/adapters/github_app.js');
+const { get_item_labels } = await import('../src/adapters/github.js');
 
 // ---------------------------------------------------------------------------
 // Tests
@@ -141,5 +142,80 @@ describe('mint_installation_token', () => {
     );
 
     restore_fetch();
+  });
+});
+
+describe('installation token reuse', () => {
+  const config = {
+    source: { github_app_id: TEST_APP_ID, github_app_installation_id: TEST_INSTALLATION_ID },
+  };
+  const event = { repo: 'owner/repo', number: 1 };
+  const inMinutes = (n) => new Date(Date.now() + n * 60_000).toISOString();
+  let exchanges;
+  let apiStatus;
+  let exchangeStatus;
+  let lifetimeMinutes;
+  let originalKey;
+
+  beforeEach(() => {
+    reset_installation_token_cache();
+    originalKey ??= process.env.CLAGENTIC_TRIAGE_GITHUB_APP_PRIVATE_KEY;
+    process.env.CLAGENTIC_TRIAGE_GITHUB_APP_PRIVATE_KEY = TEST_PRIVATE_KEY_PEM;
+    exchanges = 0;
+    apiStatus = 200;
+    exchangeStatus = 201;
+    lifetimeMinutes = 60;
+    stub_fetch(async (url) => {
+      if (url.includes('/access_tokens')) {
+        exchanges += 1;
+        return new Response(
+          JSON.stringify({ token: `t${exchanges}`, expires_at: inMinutes(lifetimeMinutes) }),
+          { status: exchangeStatus },
+        );
+      }
+      return new Response('{"labels":[]}', { status: apiStatus });
+    });
+  });
+
+  after(() => {
+    restore_fetch();
+    reset_installation_token_cache();
+    if (originalKey === undefined) {
+      delete process.env.CLAGENTIC_TRIAGE_GITHUB_APP_PRIVATE_KEY;
+    } else {
+      process.env.CLAGENTIC_TRIAGE_GITHUB_APP_PRIVATE_KEY = originalKey;
+    }
+  });
+
+  const call = () => get_item_labels(config, event);
+
+  it('AC8: one exchange serves many calls, parallel ones included', async () => {
+    await Promise.all([call(), call(), call()]);
+    await call();
+    assert.equal(exchanges, 1);
+  });
+
+  it('AC8: exchanges anew within 5 minutes of expires_at', async () => {
+    lifetimeMinutes = 4;
+    await call();
+    await call();
+    assert.equal(exchanges, 2);
+  });
+
+  it('AC8: exchanges anew after a 401 answer', async () => {
+    await call();
+    apiStatus = 401;
+    await assert.rejects(call);
+    apiStatus = 200;
+    await call();
+    assert.equal(exchanges, 2);
+  });
+
+  it('does not cache a failed exchange', async () => {
+    exchangeStatus = 403;
+    await assert.rejects(call, /403/);
+    exchangeStatus = 201;
+    await call();
+    assert.equal(exchanges, 2);
   });
 });

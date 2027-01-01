@@ -18,7 +18,7 @@ import { join } from 'path';
 import { fileURLToPath } from 'url';
 
 import { parseYaml } from './yaml.js';
-import { _resolve_token } from './adapters/github.js';
+import { _resolve_token, _api_fetch } from './adapters/github.js';
 
 // ---------------------------------------------------------------------------
 // Package version — read once at module load time, used in User-Agent
@@ -134,7 +134,7 @@ function _headers(token) {
  */
 async function _get(url, token) {
   try {
-    const res = await globalThis.fetch(url, { headers: _headers(token) });
+    const res = await _api_fetch(url, { headers: _headers(token) });
     if (!res.ok) {
       return { ok: false, status: res.status, data: null };
     }

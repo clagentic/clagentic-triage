@@ -13,7 +13,7 @@ import { createHmac, timingSafeEqual } from 'node:crypto';
 import { readFile } from 'fs/promises';
 import { join } from 'path';
 import { fileURLToPath } from 'url';
-import { mint_installation_token } from './github_app.js';
+import { get_installation_token, invalidate_installation_token } from './github_app.js';
 
 // ---------------------------------------------------------------------------
 // Package version — read once at module load time
@@ -159,8 +159,9 @@ async function _resolve_private_key_pem(src) {
 /**
  * Resolve the GitHub API token for a given config.
  *
- * If GitHub App credentials are present (`source.github_app_id`), a fresh
- * installation token is minted via the App's private key. Otherwise falls back
+ * If GitHub App credentials are present (`source.github_app_id`), the
+ * installation token minted via the App's private key is returned (cached until
+ * shortly before it expires). Otherwise falls back
  * to the PAT from `config.github_token()`.
  *
  * The private key PEM is resolved via `_resolve_private_key_pem`: an inline
@@ -177,7 +178,7 @@ export async function _resolve_token(config) {
   const src = config.source ?? {};
   if (src.github_app_id) {
     const private_key_pem = await _resolve_private_key_pem(src);
-    return mint_installation_token({
+    return get_installation_token({
       app_id: src.github_app_id,
       private_key_pem,
       installation_id: src.github_app_installation_id,
@@ -208,6 +209,22 @@ function _headers(token, etag) {
     h['If-None-Match'] = etag;
   }
   return h;
+}
+
+/**
+ * fetch() for every authenticated API call: a 401 drops the cached installation
+ * token, so the next call gets a new one.
+ *
+ * @param {string} url
+ * @param {object} init
+ * @returns {Promise<Response>}
+ */
+export async function _api_fetch(url, init) {
+  const res = await globalThis.fetch(url, init);
+  if (res.status === 401) {
+    invalidate_installation_token(init.headers.Authorization.replace(/^Bearer /, ''));
+  }
+  return res;
 }
 
 /**
@@ -267,20 +284,26 @@ function _rateLimitHint(headers) {
 /**
  * Follow Link rel="next" pagination, accumulating results.
  * Stops when there is no next page or PER_REPO_SAFETY_CAP items are collected.
+ * With `stopAt` the cap does not apply: pages are followed until the first item
+ * `stopAt` matches, and that item and everything after it are left out.
  *
  * @param {string} url          - Initial URL
  * @param {string} token        - GitHub token
  * @param {string} [cacheKey]   - Optional key to use for ETag cache
- * @returns {Promise<{ items: object[], status: number }>}
+ * @param {object} [opts]
+ * @param {(item: object) => boolean} [opts.stopAt]
+ * @param {number} [opts.maxPages]
+ * @returns {Promise<{ items: object[], status: number, pages?: number }>}
  *   status 304 means cached; items will be empty and caller should use cache.
  */
-async function _fetchPaginated(url, token, cacheKey) {
+async function _fetchPaginated(url, token, cacheKey, { stopAt, maxPages = Infinity } = {}) {
   const items = [];
+  let pages = 0;
   let nextUrl = url;
   let firstPage = true;
   let pendingEtag = null;
 
-  while (nextUrl && items.length < PER_REPO_SAFETY_CAP) {
+  while (nextUrl && pages < maxPages && (stopAt || items.length < PER_REPO_SAFETY_CAP)) {
     // Only send ETag on first page of a paginated series, and only if not expired.
     let etag;
     if (firstPage && cacheKey) {
@@ -294,7 +317,7 @@ async function _fetchPaginated(url, token, cacheKey) {
         }
       }
     }
-    const res = await globalThis.fetch(nextUrl, { headers: _headers(token, etag) });
+    const res = await _api_fetch(nextUrl, { headers: _headers(token, etag) });
 
     if (firstPage && res.status === 304) {
       // Still honour rate-limit headers on 304 responses — they count against the budget.
@@ -336,7 +359,14 @@ async function _fetchPaginated(url, token, cacheKey) {
     }
 
     const page = await res.json();
-    items.push(...(Array.isArray(page) ? page : [page]));
+    const pageItems = Array.isArray(page) ? page : [page];
+    pages += 1;
+    const stopIndex = stopAt ? pageItems.findIndex(stopAt) : -1;
+    if (stopIndex !== -1) {
+      items.push(...pageItems.slice(0, stopIndex));
+      break;
+    }
+    items.push(...pageItems);
 
     // Follow Link: <url>; rel="next"
     const link = res.headers.get('Link') ?? '';
@@ -345,7 +375,7 @@ async function _fetchPaginated(url, token, cacheKey) {
     firstPage = false;
   }
 
-  return { items, status: 200, pendingEtag };
+  return { items, status: 200, pendingEtag, pages };
 }
 
 // ---------------------------------------------------------------------------
@@ -536,6 +566,7 @@ function _normalize(raw, repo, forceType = null, defaultBranch = null, webhookAc
       merged: isPr ? Boolean(raw.pull_request?.merged_at ?? raw.merged_at ?? raw.merged) : false,
       head_ref: isPr ? (raw.head?.ref ?? '') : '',
       base_ref: isPr ? (raw.base?.ref ?? '') : '',
+      ...(isPr ? { merged_at: raw.pull_request?.merged_at ?? raw.merged_at ?? null } : {}),
       default_branch: defaultBranch,
       webhook_action: webhookAction,
     },
@@ -750,7 +781,7 @@ export async function list_events(config, since) {
         }
       }
 
-      const page1Res = await globalThis.fetch(page1Url, { headers: _headers(token, page1Etag) });
+      const page1Res = await _api_fetch(page1Url, { headers: _headers(token, page1Etag) });
       await _handleRateLimit(page1Res.headers);
 
       if (page1Res.status === 304) {
@@ -855,7 +886,7 @@ export async function list_events(config, since) {
       while (nextPageUrl && shouldContinue) {
         // Pages 2+ are fetched without ETag headers — ETags are per-URL and
         // page 1's ETag covers the canonical resource, not individual pages.
-        const res = await globalThis.fetch(nextPageUrl, { headers: _headers(token) });
+        const res = await _api_fetch(nextPageUrl, { headers: _headers(token) });
         await _handleRateLimit(res.headers);
 
         if (res.status === 401) {
@@ -963,7 +994,7 @@ export async function get_default_branch(config, repo) {
   const token = await _resolve_token(config);
   const url = `${GITHUB_API}/repos/${repo}`;
 
-  const res = await globalThis.fetch(url, { headers: _headers(token) });
+  const res = await _api_fetch(url, { headers: _headers(token) });
   if (!res.ok) {
     console.warn(`[github adapter] get_default_branch failed (${res.status}) for ${repo}`);
     return null;
@@ -988,8 +1019,13 @@ export async function get_default_branch(config, repo) {
  *
  * @param {object} config
  * @param {string} repo    - "owner/repo"
- * @param {string} [since] - ISO 8601 timestamp; PRs updated before this are excluded
+ * @param {string} [since] - ISO 8601 timestamp; only PRs merged at or after it are
+ *   returned, and paging stops at the first PR last updated before it (the
+ *   pulls list has no `since` parameter of its own). Without it the listing is
+ *   bounded by the safety cap.
  * @returns {Promise<object[]>} Normalized PR Events (type='pr') with metadata.merged=true
+ * @throws {AdapterError} when there are merged PRs but the default branch cannot
+ *   be read: without it they cannot be told from merges to other branches
  */
 export async function list_merged_prs(config, repo, since) {
   const token = await _resolve_token(config);
@@ -998,12 +1034,20 @@ export async function list_merged_prs(config, repo, since) {
     return [];
   }
 
-  const sinceParam = since ? `&since=${encodeURIComponent(since)}` : '';
-  const url = `${GITHUB_API}/repos/${repo}/pulls?state=closed&sort=updated&direction=desc${sinceParam}&per_page=100`;
+  const url = `${GITHUB_API}/repos/${repo}/pulls?state=closed&sort=updated&direction=desc&per_page=100`;
+  const sinceMs = since ? Date.parse(since) : null;
+  const stopAt = since ? (raw) => Date.parse(raw.updated_at) < sinceMs : undefined;
 
   let result;
   try {
-    result = await _fetchPaginated(url, token, null);
+    result = await _fetchPaginated(url, token, null, { stopAt });
+    // A PR updated while later pages were being read moves to the front and
+    // would be skipped; one more look at the first page picks it up.
+    if (result.status === 200 && stopAt && result.pages > 1) {
+      const head = await _fetchPaginated(url, token, null, { stopAt, maxPages: 1 });
+      const seen = new Set(result.items.map((raw) => raw.number));
+      result = { status: head.status, items: [...result.items, ...head.items.filter((raw) => !seen.has(raw.number))] };
+    }
   } catch (err) {
     if (err instanceof AdapterError && err.code === 'auth_failure') {
       console.warn(`[github adapter] auth failure listing merged PRs for ${repo}: ${err.message}`);
@@ -1019,11 +1063,19 @@ export async function list_merged_prs(config, repo, since) {
     return [];
   }
 
-  const defaultBranch = await get_default_branch(config, repo);
+  const merged = result.items.filter(
+    (raw) => Boolean(raw.merged_at) && !(Date.parse(raw.merged_at) < sinceMs),
+  );
+  if (merged.length === 0) {
+    return [];
+  }
 
-  return result.items
-    .filter((raw) => Boolean(raw.merged_at))
-    .map((raw) => _normalize(raw, repo, 'pr', defaultBranch));
+  const defaultBranch = await get_default_branch(config, repo);
+  if (!defaultBranch) {
+    throw new AdapterError(`list_merged_prs: default branch of ${repo} could not be read`);
+  }
+
+  return merged.map((raw) => _normalize(raw, repo, 'pr', defaultBranch));
 }
 
 // ---------------------------------------------------------------------------
@@ -1143,17 +1195,12 @@ export async function list_releases(config, repo) {
  * repo list) is exercised in exactly one place, matching `list_events`'s
  * existing contract.
  *
- * Does not apply the `since` timestamp for releases (`list_releases` has no
- * `since` parameter — GitHub's releases-list endpoint is small enough per repo
- * that `applyReleaseTransition`'s idempotent close/label calls make repeated
- * processing of already-released issues a no-op) but does pass it through to
- * `list_merged_prs`. `list_open_prs` also has no `since` parameter — every
- * still-open PR is re-observed each poll cycle, which is safe because
- * `applyPrOpenedTransition`/`applyPrReadyForReviewTransition` are idempotent
- * (T10, lr-9e35).
+ * `since` bounds the merged PRs only. Releases and open PRs are always listed
+ * in full; the caller decides which of them it has already acted on.
  *
  * @param {object} config
- * @param {string} [since] - ISO 8601 timestamp, passed through to list_merged_prs
+ * @param {string|((repo: string) => string|undefined)} [since] - ISO 8601
+ *   timestamp for list_merged_prs, or a function giving one per repo
  * @returns {Promise<{ mergedPrs: object[], releases: object[], openPrs: object[] }>}
  */
 export async function list_lifecycle_events(config, since) {
@@ -1174,7 +1221,8 @@ export async function list_lifecycle_events(config, since) {
 
   for (const repo of repos) {
     try {
-      const prs = await list_merged_prs(config, repo, since);
+      const repoSince = typeof since === 'function' ? since(repo) : since;
+      const prs = await list_merged_prs(config, repo, repoSince);
       mergedPrs.push(...prs);
     } catch (err) {
       console.warn(`[github adapter] error listing merged PRs for ${repo}: ${err.message}`);
@@ -1275,7 +1323,7 @@ export async function post_comment(config, event, body) {
   const token = await _resolve_token(config);
   const url = `${GITHUB_API}/repos/${event.repo}/issues/${event.number}/comments`;
 
-  const res = await globalThis.fetch(url, {
+  const res = await _api_fetch(url, {
     method: 'POST',
     headers: { ..._headers(token), 'Content-Type': 'application/json' },
     body: JSON.stringify({ body }),
@@ -1344,7 +1392,7 @@ export async function close_item(config, event) {
     patchBody = { state: 'closed', state_reason: 'not_planned' };
   }
 
-  const res = await globalThis.fetch(url, {
+  const res = await _api_fetch(url, {
     method: 'PATCH',
     headers: { ..._headers(token), 'Content-Type': 'application/json' },
     body: JSON.stringify(patchBody),
@@ -1384,7 +1432,7 @@ export async function close_item_completed(config, event) {
   const token = await _resolve_token(config);
   const url = `${GITHUB_API}/repos/${event.repo}/issues/${event.number}`;
 
-  const res = await globalThis.fetch(url, {
+  const res = await _api_fetch(url, {
     method: 'PATCH',
     headers: { ..._headers(token), 'Content-Type': 'application/json' },
     body: JSON.stringify({ state: 'closed', state_reason: 'completed' }),
@@ -1418,7 +1466,7 @@ export async function request_changes(config, event, body) {
   const token = await _resolve_token(config);
   const url = `${GITHUB_API}/repos/${event.repo}/pulls/${event.number}/reviews`;
 
-  const res = await globalThis.fetch(url, {
+  const res = await _api_fetch(url, {
     method: 'POST',
     headers: { ..._headers(token), 'Content-Type': 'application/json' },
     body: JSON.stringify({ event: 'REQUEST_CHANGES', body }),
@@ -1451,7 +1499,7 @@ export async function approve_pr(config, event) {
   const token = await _resolve_token(config);
   const url = `${GITHUB_API}/repos/${event.repo}/pulls/${event.number}/reviews`;
 
-  const res = await globalThis.fetch(url, {
+  const res = await _api_fetch(url, {
     method: 'POST',
     headers: { ..._headers(token), 'Content-Type': 'application/json' },
     body: JSON.stringify({ event: 'APPROVE' }),
@@ -1484,7 +1532,7 @@ export async function get_item_labels(config, event) {
   const token = await _resolve_token(config);
   const url = `${GITHUB_API}/repos/${event.repo}/issues/${event.number}`;
 
-  const res = await globalThis.fetch(url, { headers: _headers(token) });
+  const res = await _api_fetch(url, { headers: _headers(token) });
 
   if (!res.ok) {
     throw new AdapterError(`get_item_labels failed: ${res.status} ${res.statusText}`);
@@ -1510,7 +1558,7 @@ export async function label_item(config, event, labels) {
   const token = await _resolve_token(config);
   const url = `${GITHUB_API}/repos/${event.repo}/issues/${event.number}/labels`;
 
-  const res = await globalThis.fetch(url, {
+  const res = await _api_fetch(url, {
     method: 'POST',
     headers: { ..._headers(token), 'Content-Type': 'application/json' },
     body: JSON.stringify({ labels }),
@@ -1545,7 +1593,7 @@ export async function unlabel_item(config, event, label) {
   const token = await _resolve_token(config);
   const url = `${GITHUB_API}/repos/${event.repo}/issues/${event.number}/labels/${encodeURIComponent(label)}`;
 
-  const res = await globalThis.fetch(url, {
+  const res = await _api_fetch(url, {
     method: 'DELETE',
     headers: _headers(token),
   });
@@ -1845,7 +1893,7 @@ export async function check_token_scopes(config) {
   }
 
   try {
-    const res = await globalThis.fetch(`${GITHUB_API}/`, {
+    const res = await _api_fetch(`${GITHUB_API}/`, {
       headers: _headers(token),
     });
 
@@ -2001,7 +2049,7 @@ export async function get_pr_closing_issues(config, event) {
   const token = await _resolve_token(config);
   const [owner, name] = event.repo.split('/');
 
-  const res = await globalThis.fetch(GITHUB_GRAPHQL_API, {
+  const res = await _api_fetch(GITHUB_GRAPHQL_API, {
     method: 'POST',
     headers: { ..._headers(token), 'Content-Type': 'application/json' },
     body: JSON.stringify({

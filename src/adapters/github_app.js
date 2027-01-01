@@ -5,13 +5,20 @@
  * key without any third-party JWT library. Requires Node 20+ (built-in fetch and
  * crypto.subtle).
  *
- * The token is intentionally not cached here — the adapter layer decides when to
- * mint a fresh token relative to its poll cycle.
+ * get_installation_token() reuses one token per App installation until shortly
+ * before GitHub's expires_at. The token is held in memory only and is never
+ * logged or written.
  */
 
 import { createSign } from 'node:crypto';
 
 const GITHUB_API = 'https://api.github.com';
+
+/** A cached token is replaced this long before GitHub's expires_at. */
+const TOKEN_REFRESH_MARGIN_MS = 5 * 60 * 1000;
+
+/** @type {Map<string, { promise: Promise<string>, token: string|null, expiresAtMs: number }>} */
+const _tokenCache = new Map();
 
 /**
  * Encode a Buffer or Uint8Array as a URL-safe base64 string (no padding).
@@ -67,7 +74,63 @@ function _build_jwt(app_id, private_key_pem) {
  * @param {string|number} opts.installation_id  - Installation numeric ID (as string or number)
  * @returns {Promise<string>}                    - The installation token (valid ~1 hour)
  */
-export async function mint_installation_token({ app_id, private_key_pem, installation_id }) {
+export async function mint_installation_token(opts) {
+  const { token } = await _exchange(opts);
+  return token;
+}
+
+/**
+ * Return the installation token for an App installation, reusing the cached one
+ * until 5 minutes before it expires. Parallel callers share one exchange; a
+ * failed exchange is not cached, and neither is a response without expires_at.
+ *
+ * @param {Parameters<typeof mint_installation_token>[0]} opts
+ * @returns {Promise<string>}
+ */
+export async function get_installation_token(opts) {
+  const key = `${opts.app_id}:${opts.installation_id}`;
+  const cached = _tokenCache.get(key);
+  if (cached && Date.now() < cached.expiresAtMs - TOKEN_REFRESH_MARGIN_MS) {
+    return cached.promise;
+  }
+
+  const entry = { promise: null, token: null, expiresAtMs: Number.POSITIVE_INFINITY };
+  entry.promise = _exchange(opts).then(
+    ({ token, expires_at }) => {
+      entry.token = token;
+      entry.expiresAtMs = Date.parse(expires_at ?? '') || 0;
+      return token;
+    },
+    (err) => {
+      if (_tokenCache.get(key) === entry) {
+        _tokenCache.delete(key);
+      }
+      throw err;
+    },
+  );
+  _tokenCache.set(key, entry);
+  return entry.promise;
+}
+
+/**
+ * Drop a cached token GitHub has refused, so the next call exchanges a new one.
+ *
+ * @param {string} token
+ */
+export function invalidate_installation_token(token) {
+  for (const [key, entry] of _tokenCache) {
+    if (entry.token === token) {
+      _tokenCache.delete(key);
+    }
+  }
+}
+
+/** Empty the token cache. */
+export function reset_installation_token_cache() {
+  _tokenCache.clear();
+}
+
+async function _exchange({ app_id, private_key_pem, installation_id }) {
   let jwt;
   try {
     jwt = _build_jwt(app_id, private_key_pem);
@@ -99,5 +162,5 @@ export async function mint_installation_token({ app_id, private_key_pem, install
   }
 
   const data = await res.json();
-  return data.token;
+  return { token: data.token, expires_at: data.expires_at };
 }
