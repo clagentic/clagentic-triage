@@ -104,8 +104,9 @@ provisioning the account itself, before ever rendering the unit:
 After provisioning (or verifying) the account, install.sh runs `chown -R
 ${RUN_USER}:${RUN_GROUP}` on `CLAGENTIC_TRIAGE_INSTALL_DIR` so the service
 can read its own checkout and write its own runtime state (e.g.
-`.triage/*.jsonl`, written relative to the unit's `WorkingDirectory`) without
-relaxing the unit's `ProtectHome`/`ProtectSystem` hardening.
+`.triage/*.jsonl` and `.triage/lifecycle-state.json`, written relative to the
+unit's `WorkingDirectory`) without relaxing the unit's
+`ProtectHome`/`ProtectSystem` hardening.
 
 ## Update
 

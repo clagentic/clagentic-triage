@@ -480,6 +480,7 @@ whichever backend the operator configured) and must not share a trust boundary.
 | `status_hooks.path` | `"/status-hook"` | HTTP path the server listens on. |
 | `release_notify.comment_template` | `"Shipped in {version}: {task_url}"` | Comment body template. Placeholders: `{version}`, `{task_url}`, `{task_id}`, `{repo}`, `{number}`. |
 | `task_index` | `".triage/task-index.jsonl"` | Path to the durable task_id -> origin side-index (`src/task_index.js`). |
+| `lifecycle_state` | `".triage/lifecycle-state.json"` | What the lifecycle sweep has already done, per repo (see below). `null` or `""` keeps it in memory only, so each restart is a first run. |
 
 ### Sending a status-callback request
 
@@ -512,6 +513,25 @@ non-LLM-assessed pattern the PR-merge/release transitions use
 (`docs/DESIGN-DECISIONS.md`, T6). No config flag gates this — it activates
 whenever the PR-merge/release lifecycle poll already applies (i.e. whenever
 the adapter implements `list_lifecycle_events`).
+
+## The lifecycle sweep's record
+
+The sweep asks about each merged PR and published release once and records it in
+the `lifecycle_state` file, which survives restarts.
+
+- **First run for a repo** (no record, or a repo newly added to the watch list):
+  it looks back 24 hours. Releases published before that are taken as done without
+  a call and older merged PRs are not looked at, so issues from the repo's earlier
+  history get no label. Webhook deliveries are not affected.
+- **After a stop**: everything merged since the record is routed.
+- **Edited release notes**: a release is routed again when the set of issues its
+  notes close changes.
+- **A closing link added by hand** to a merged PR more than a day after the merge
+  is not picked up by the poll.
+- **A failed item** is logged with its number and retried after 1 minute, doubling
+  to 60; the other items go on.
+- **An unusable file** is renamed to `<file>.corrupt-<time>` and reported, and the
+  repo starts as a first run.
 
 | PR state | Linked issue transition |
 |---|---|
