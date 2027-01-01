@@ -34,6 +34,7 @@ export const DEFAULT_STATUS_VALUES = [
   'in-progress',
   'in-review',
   'awaiting-release',
+  'in-beta',
   'released',
 ];
 

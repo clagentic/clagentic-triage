@@ -16,6 +16,7 @@
  *     "dispatcher": "...",    // optional — narrows the task_index lookup (recommended)
  *     "status": "shipped",    // required — only "shipped" is currently handled
  *     "version": "...",       // optional — included in the comment template
+ *     "prerelease": false,    // optional — true posts the prerelease text and sets in-beta
  *   }
  *
  * Auth model (RT-004 parity): HMAC-SHA256 over the raw request body, using a
@@ -121,10 +122,15 @@ function sendJson(res, status, body) {
  * @returns {Promise<{ status: number, body: object }>}
  */
 async function _handleShipped(config, adapter, payload) {
-  const { task_id, dispatcher, version = null } = payload;
+  const { task_id, dispatcher, version = null, prerelease = false } = payload;
 
   if (typeof task_id !== 'string' || task_id.length === 0) {
     return { status: 400, body: { error: 'task_id is required' } };
+  }
+
+  // A string such as "false" must not decide whether an issue reads as released.
+  if (typeof prerelease !== 'boolean') {
+    return { status: 400, body: { error: 'prerelease must be a boolean' } };
   }
 
   const record = await lookupTask(config, task_id, { dispatcher });
@@ -139,16 +145,17 @@ async function _handleShipped(config, adapter, payload) {
     return { status: 200, body: { status: 'incomplete_origin_record' } };
   }
 
-  const result = await applyReleaseNotice(config, adapter, {
+  const { posted, labeled, comment_url } = await applyReleaseNotice(config, adapter, {
     repo: record.repo,
     number: record.number,
     url: record.event_url,
     task_id,
     task_url: record.task_url,
     version,
+    prerelease,
   });
 
-  return { status: 200, body: { status: 'ok', ...result } };
+  return { status: 200, body: { status: 'ok', posted, labeled, comment_url } };
 }
 
 /**

@@ -23,6 +23,7 @@ import {
   isMergedToDefaultBranch,
   applyMergeTransition,
   applyReleaseTransition,
+  tellReleaseIssues,
   applyPrOpenedTransition,
   applyPrReadyForReviewTransition,
   createLifecycleBackoffState,
@@ -80,6 +81,9 @@ function _warnIfOverprivilegedWithWriteActions(scopeResult, config) {
 // Argument parsing
 // ---------------------------------------------------------------------------
 
+/** Flags that never take a value, so they can stand before a positional. */
+const BARE_FLAGS = new Set(['dry-run']);
+
 /**
  * Parse process.argv into { command, args, flags }.
  * flags is a Map of flagName -> value (boolean true for bare flags).
@@ -99,7 +103,7 @@ function parseArgv(argv) {
     if (tok.startsWith('--')) {
       const name = tok.slice(2);
       const next = tokens[i + 1];
-      if (next !== undefined && !next.startsWith('--')) {
+      if (!BARE_FLAGS.has(name) && next !== undefined && !next.startsWith('--')) {
         flags.set(name, next);
         i += 2;
       } else {
@@ -812,6 +816,52 @@ async function cmdReject(args, flags) {
   out(`Rejected: ${updated.id}`);
 }
 
+/**
+ * Tell the issues of one named release, by the same path the sweep takes, also
+ * for a release the sweep counts as done. The lifecycle record is not touched.
+ */
+async function cmdReleaseNotice(args, flags, deps = {}) {
+  const [repo, tag] = args;
+  // A mistyped --dry-run must not post.
+  const unknown = [...flags.keys()].filter((f) => !['config', 'env-file', 'dry-run'].includes(f));
+  if (!repo || !tag || args.length > 2 || unknown.length > 0) {
+    err('Usage: clagentic-triage release-notice <owner/repo> <tag> [--dry-run] [--config <path>]');
+    process.exit(1);
+    return;
+  }
+
+  const config = await getConfig(flags);
+  const adapter = await (deps.loadAdapter ?? loadAdapter)(config);
+  if (!adapter.is_repo_in_watch_scope(config, repo)) {
+    err(`clagentic-triage release-notice: ${repo} is not a watched repository`);
+    process.exit(1);
+    return;
+  }
+  const release = await adapter.get_release_by_tag(config, repo, tag);
+  if (!release) {
+    err(`clagentic-triage release-notice: no published release ${tag} in ${repo}`);
+    process.exit(1);
+    return;
+  }
+
+  const dryRun = flags.has('dry-run');
+  const { previous_tag, issues } = await tellReleaseIssues(config, adapter, release, { dryRun });
+  if (previous_tag === null) {
+    return;
+  }
+  const kind = release.metadata.prerelease ? 'prerelease' : 'stable release';
+  out(`${repo} ${tag} (${kind}, since ${previous_tag}): ${issues.length} issue(s)${dryRun ? ', dry run' : ''}`);
+  for (const issue of issues) {
+    out(`${issue.repo}#${issue.number}: ${issue.action}${issue.error ? `: ${issue.error}` : ''}`);
+    if (issue.body !== null) {
+      out(issue.body);
+    }
+  }
+  if (issues.some((issue) => issue.error)) {
+    process.exit(1);
+  }
+}
+
 function cmdHelp() {
   out(`clagentic-triage - LLM-powered triage agent
 
@@ -852,6 +902,13 @@ Usage:
     Apply the item's stored suggested labels (trusted-axis filter and
     single-status rule as for approve), for an item in any status. Runs no
     action class and does not change the item.
+
+  clagentic-triage release-notice <owner/repo> <tag> [--dry-run] [--config <path>]
+    Tell the issues closed by the pull requests in one published release of a
+    watched repository: comment, and label in-beta for a prerelease or
+    released and close for a stable one. Nothing already posted is posted again. --dry-run writes nothing and
+    prints each issue, the action and the whole text. Exits 1 when the release
+    or repository is not found or an issue failed.
 
   clagentic-triage state <owner/repo> <number> [--config <path>]
     Report an issue's current lifecycle state, derived live from its
@@ -956,6 +1013,10 @@ export async function main(argvIn = process.argv, deps = {}) {
 
       case 'label':
         await cmdLabel(args, flags, deps);
+        break;
+
+      case 'release-notice':
+        await cmdReleaseNotice(args, flags, deps);
         break;
 
       case 'state':

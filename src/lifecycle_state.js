@@ -5,8 +5,8 @@
  *   since    - merged PRs from before this time are never looked at again
  *   baseline - releases published before this time count as done when first
  *              seen; fixed at the repo's first run
- *   done     - merged PR number -> merged_at; release key -> digest of the
- *              issues its notes close
+ *   done     - merged PR number -> merged_at; release key -> published_at. A
+ *              release is done when its key is there, whatever the value
  *   retry    - item key -> { attempts, next_at, at }; `at` is a merged PR's
  *              merged_at, which `since` must not move past
  *

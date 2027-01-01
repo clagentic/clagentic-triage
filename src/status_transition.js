@@ -21,7 +21,7 @@ export const ACCEPTED_STATUS_VALUE = 'accepted';
  * has already moved past acceptance. needs-info and blocked are not listed, so
  * a dispatch replaces them.
  */
-export const ACCEPTED_NO_REGRESS_VALUES = ['in-progress', 'in-review', 'awaiting-release', 'released'];
+export const ACCEPTED_NO_REGRESS_VALUES = ['in-progress', 'in-review', 'awaiting-release', 'in-beta', 'released'];
 
 /**
  * Resolve the namespaced `status/<value>` label string for a vocabulary value.

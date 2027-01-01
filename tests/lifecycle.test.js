@@ -4,7 +4,8 @@
  * Uses a fake adapter double — no real GitHub calls. Covers:
  *   - isMergedToDefaultBranch detection
  *   - applyMergeTransition -> status/awaiting-release (never released)
- *   - applyReleaseTransition -> released + close (never awaiting-release)
+ *   - the release step -> the issues of the pull requests in a release are told;
+ *     a stable release also applies released and closes
  *   - the single-status invariant on both transitions
  */
 
@@ -37,7 +38,7 @@ function makeConfig(overrides = {}) {
     },
     labels: {
       status_namespace: 'status',
-      status_values: ['needs-triage', 'in-review', 'awaiting-release', 'released'],
+      status_values: ['needs-triage', 'in-review', 'awaiting-release', 'in-beta', 'released'],
       not_planned_values: ['wontfix', 'duplicate', 'invalid'],
       axes: { kind: [], priority: [], area: [] },
     },
@@ -98,16 +99,6 @@ function makeMergedPrEvent(overrides = {}) {
       base_ref: 'main',
       default_branch: 'main',
     },
-    ...overrides,
-  };
-}
-
-function makeReleaseEvent(overrides = {}) {
-  return {
-    id: 'owner/repo#release-1',
-    type: 'release',
-    repo: 'owner/repo',
-    body: 'Closes #42',
     ...overrides,
   };
 }
@@ -214,138 +205,6 @@ describe('applyMergeTransition', () => {
     assert.equal(result.issues.length, 2);
     assert.deepEqual(state.labels['owner/repo#42'], ['status/awaiting-release']);
     assert.deepEqual(state.labels['owner/repo#43'], ['status/awaiting-release']);
-  });
-});
-
-describe('applyReleaseTransition', () => {
-  it('applies released + closes the referenced same-repo issue', async () => {
-    const config = makeConfig();
-    const { adapter, state } = makeFakeAdapter({
-      initialLabels: { 'owner/repo#42': ['status/awaiting-release'] },
-    });
-
-    const result = await applyReleaseTransition(config, adapter, makeReleaseEvent());
-
-    assert.equal(result.applied, true);
-    assert.deepEqual(result.issues, [{ repo: 'owner/repo', number: 42, labeled: true, closed: true }]);
-    assert.deepEqual(state.labels['owner/repo#42'], ['status/released']);
-    assert.ok(state.closed.has('owner/repo#42'));
-  });
-
-  it('removes the prior awaiting-release label — awaiting-release != released', async () => {
-    const config = makeConfig();
-    const { adapter, state } = makeFakeAdapter({
-      initialLabels: { 'owner/repo#42': ['status/awaiting-release'] },
-    });
-
-    await applyReleaseTransition(config, adapter, makeReleaseEvent());
-
-    assert.deepEqual(state.unlabelCalls, [{ repo: 'owner/repo', number: 42, label: 'status/awaiting-release' }]);
-    assert.ok(!state.labels['owner/repo#42'].includes('status/awaiting-release'));
-  });
-
-  it('is idempotent — a second run for an already-released issue does not relabel', async () => {
-    const config = makeConfig();
-    const { adapter, state } = makeFakeAdapter({
-      initialLabels: { 'owner/repo#42': ['status/released'] },
-    });
-
-    const result = await applyReleaseTransition(config, adapter, makeReleaseEvent());
-
-    assert.deepEqual(result.issues, [{ repo: 'owner/repo', number: 42, labeled: false, closed: true }]);
-    assert.equal(state.labelCalls.length, 0);
-    // close_item_completed is still called — idempotent on GitHub's side.
-    assert.equal(state.closeCalls.length, 1);
-  });
-
-  it('honors an in-scope cross-repo owner/repo#N reference in the release body', async () => {
-    const config = makeConfig({ source: { repos: ['owner/repo', 'other-org/other-repo'], org: null } });
-    const { adapter, state } = makeFakeAdapter();
-
-    const event = makeReleaseEvent({ body: 'Fixes other-org/other-repo#99' });
-    const result = await applyReleaseTransition(config, adapter, event);
-
-    assert.deepEqual(result.issues, [{ repo: 'other-org/other-repo', number: 99, labeled: true, closed: true }]);
-    assert.deepEqual(state.labels['other-org/other-repo#99'], ['status/released']);
-  });
-
-  it('drops an out-of-scope cross-repo reference — confused-deputy guard (BOBBIE review 4629660561)', async () => {
-    // Default makeConfig() watch scope is exactly "owner/repo"; a release body
-    // for that repo referencing a DIFFERENT, unconfigured repo must not drive
-    // any label/close call against it — the release body is publisher-
-    // controlled, not operator-controlled trust input.
-    const config = makeConfig();
-    const { adapter, state } = makeFakeAdapter();
-
-    const event = makeReleaseEvent({ body: 'Fixes some-other-org/some-other-repo#1' });
-    const result = await applyReleaseTransition(config, adapter, event);
-
-    assert.equal(result.applied, false);
-    assert.deepEqual(result.issues, []);
-    assert.equal(state.labelCalls.length, 0);
-    assert.equal(state.closeCalls.length, 0);
-    assert.equal(state.labels['some-other-org/some-other-repo#1'], undefined);
-  });
-
-  it('drops an out-of-scope SAME-repo-shaped ref when the watch scope is narrower still', async () => {
-    // Even a same-repo bare #N ref must respect the watch scope: if the
-    // operator's config does not include the release's own repo, nothing
-    // should be actioned (defense in depth against a misconfigured scope).
-    const config = makeConfig({ source: { repos: ['some-other/repo'], org: null } });
-    const { adapter, state } = makeFakeAdapter();
-
-    const result = await applyReleaseTransition(config, adapter, makeReleaseEvent());
-
-    assert.equal(result.applied, false);
-    assert.deepEqual(result.issues, []);
-    assert.equal(state.labelCalls.length, 0);
-    assert.equal(state.closeCalls.length, 0);
-  });
-
-  it('honors cross-repo refs under an org wildcard scope when the ref owner matches the org', async () => {
-    const config = makeConfig({ source: { repos: ['*'], org: 'owner' } });
-    const { adapter, state } = makeFakeAdapter();
-
-    const event = makeReleaseEvent({ body: 'Fixes owner/another-repo#5' });
-    const result = await applyReleaseTransition(config, adapter, event);
-
-    assert.deepEqual(result.issues, [{ repo: 'owner/another-repo', number: 5, labeled: true, closed: true }]);
-    assert.deepEqual(state.labels['owner/another-repo#5'], ['status/released']);
-  });
-
-  it('drops cross-repo refs under an org wildcard scope when the ref owner does not match the org', async () => {
-    const config = makeConfig({ source: { repos: ['*'], org: 'owner' } });
-    const { adapter, state } = makeFakeAdapter();
-
-    const event = makeReleaseEvent({ body: 'Fixes attacker-org/evil-repo#1' });
-    const result = await applyReleaseTransition(config, adapter, event);
-
-    assert.equal(result.applied, false);
-    assert.deepEqual(result.issues, []);
-    assert.equal(state.labelCalls.length, 0);
-  });
-
-  it('is a no-op for an event that is not type=release', async () => {
-    const config = makeConfig();
-    const { adapter, state } = makeFakeAdapter();
-
-    const result = await applyReleaseTransition(config, adapter, makeMergedPrEvent());
-
-    assert.equal(result.applied, false);
-    assert.deepEqual(result.issues, []);
-    assert.equal(state.labelCalls.length, 0);
-  });
-
-  it('is a no-op when the release body has no closing-keyword references', async () => {
-    const config = makeConfig();
-    const { adapter, state } = makeFakeAdapter();
-
-    const event = makeReleaseEvent({ body: 'Just a changelog, no issue refs.' });
-    const result = await applyReleaseTransition(config, adapter, event);
-
-    assert.equal(result.applied, false);
-    assert.deepEqual(result.issues, []);
-    assert.equal(state.closeCalls.length, 0);
   });
 });
 
@@ -741,31 +600,33 @@ describe('runLifecycleCycle — record of work done', () => {
   it('routes a release again after the retried merge it covers, so released stays last', async () => {
     quiet();
     mock.timers.enable({ apis: ['Date'], now: Date.now() });
-    const { github, cycle } = setup({ pulls: [rawPr(1, ago(2))], releases: [rawRelease(5, ago(1), 'Closes #1001')] });
-    github.onClosingIssues = () => [{ message: 'boom' }, 500];
+    const { github } = setup({ pulls: [rawPr(1, ago(2))] });
+    const routed = [];
+    const release = { id: 'owner/repo#release-5', type: 'release', repo: 'owner/repo', metadata: { published_at: ago(1) } };
+    const adapter = {
+      ...githubAdapter,
+      list_lifecycle_events: async (...args) => ({
+        ...(await githubAdapter.list_lifecycle_events(...args)),
+        releases: [release],
+      }),
+    };
+    const routeFn = async (config, event, source) => {
+      if (event.type !== 'release') {
+        await routeEvent(config, event, source);
+      }
+      routed.push(event.type);
+      return { applied: true };
+    };
+    const config = makeConfig({ github_token: () => 'test-token', lifecycle_state: stateFile() });
     const state = createLifecycleBackoffState();
-    await cycle(state);
-    assert.deepEqual(github.labelled, ['status/released']);
+    github.onClosingIssues = () => [{ message: 'boom' }, 500];
+    await runLifecycleCycle(config, adapter, routeFn, state);
 
     github.onClosingIssues = null;
     later(61_000);
-    await cycle(state);
+    await runLifecycleCycle(config, adapter, routeFn, state);
 
-    assert.deepEqual(github.labelled, ['status/released', 'status/awaiting-release', 'status/released']);
-  });
-
-  it('AC6: routes a done release again once its notes name another issue', async () => {
-    quiet();
-    const published = ago(1);
-    const { github, cycle } = setup({ releases: [rawRelease(5, published, 'Closes #42')] });
-    const state = createLifecycleBackoffState();
-    await cycle(state);
-
-    github.releases = [rawRelease(5, published, 'Closes #42\nFixes #43')];
-    const edited = await cycle(state);
-    const after = await cycle(state);
-
-    assert.deepEqual([edited.releases, after.releases, github.counts.close], [1, 0, 3]);
+    assert.deepEqual(routed, ['release', 'pr', 'release']);
   });
 
   it('AC9: keeps a malformed record file aside and goes on', async () => {
@@ -872,5 +733,377 @@ describe('runLifecycleCycle — record of work done', () => {
       handler();
       process.removeListener('SIGINT', handler);
     }
+  });
+});
+
+// ---------------------------------------------------------------------------
+// The release step (DD-021): the real adapter, routeEvent, the cycle and the
+// CLI against a stubbed global fetch.
+// ---------------------------------------------------------------------------
+
+/**
+ * A repo with releases v1 (old, stable), v2 (prerelease) and v3 (stable). The
+ * commits of any range are one merge commit per pull request in `pulls`.
+ */
+function makeReleaseRepo({ pulls = [], issues = {}, notes = '' } = {}) {
+  const release = (id, hours, prerelease) => ({
+    id, tag_name: `v${id}`, prerelease, draft: false, body: notes,
+    published_at: ago(hours), html_url: `https://example.test/releases/v${id}`,
+  });
+  const gh = {
+    pulls, issues: {}, writes: [], reads: [], fail: {}, ranges: [],
+    releases: [release(1, 100, false)],
+    beta: release(2, 3, true),
+    stable: release(3, 2, false),
+  };
+  for (const n of Object.keys(issues).length ? Object.keys(issues) : pulls.flatMap((p) => p.closes)) {
+    gh.issues[n] = { state: 'OPEN', stateReason: null, comments: [], labels: ['status/awaiting-release'], ...issues[n] };
+  }
+  const json = (body, status = 200, headers = {}) => new Response(JSON.stringify(body), { status, headers });
+  const sha = (pull) => `sha${pull.number}`;
+
+  const pullNode = (pull) => ({
+    number: pull.number,
+    merged: true,
+    mergedAt: ago(10),
+    lastEditedAt: pull.editor ? ago(5) : null,
+    authorAssociation: pull.association ?? 'NONE',
+    author: { login: 'outsider', __typename: 'User' },
+    editor: pull.editor ? { login: pull.editor } : null,
+    repository: { nameWithOwner: 'owner/repo' },
+    mergeCommit: { oid: pull.mergeCommit ?? sha(pull) },
+    closingIssuesReferences: {
+      nodes: pull.closes.map((n) => ({
+        number: n, url: `https://example.test/issues/${n}`,
+        state: gh.issues[n]?.state, stateReason: gh.issues[n]?.stateReason,
+        repository: { nameWithOwner: 'owner/repo' },
+      })),
+    },
+  });
+
+  gh.fetch = async (url, init = {}) => {
+    const { pathname, searchParams } = new URL(url);
+    const method = init.method ?? 'GET';
+    const failure = gh.fail[`${method} ${pathname}`];
+    if (failure) {
+      return json(...failure);
+    }
+    gh.reads.push(`${method} ${pathname}`);
+    if (pathname === '/graphql') {
+      const { variables } = JSON.parse(init.body);
+      if (variables.number !== undefined) {
+        const { closes } = gh.pulls.find((p) => p.number === variables.number);
+        const nodes = closes.map((n) => ({ number: n, repository: { owner: { login: 'owner' }, name: 'repo' } }));
+        return json({ data: { repository: { pullRequest: { closingIssuesReferences: { nodes } } } } });
+      }
+      const repository = {};
+      for (const [key, oid] of Object.entries(variables).filter(([k]) => /^c\d+$/.test(k))) {
+        const pull = gh.pulls.find((p) => sha(p) === oid);
+        repository[key] = { associatedPullRequests: { nodes: pull ? [pullNode(pull)] : [] } };
+      }
+      return json({ data: { repository } });
+    }
+    if (pathname === '/user') {
+      return json({ login: 'triage-bot' });
+    }
+    if (pathname === '/repos/owner/repo') {
+      return json({ default_branch: 'main' });
+    }
+    if (pathname === '/repos/owner/repo/pulls') {
+      return json([]);
+    }
+    if (pathname === '/repos/owner/repo/releases') {
+      return json(gh.releases);
+    }
+    if (pathname.startsWith('/repos/owner/repo/releases/tags/')) {
+      const found = gh.releases.find((r) => pathname.endsWith(`/${r.tag_name}`));
+      return found ? json(found) : json({}, 404);
+    }
+    if (pathname.startsWith('/repos/owner/repo/compare/')) {
+      const page = Number(searchParams.get('page') ?? 1);
+      if (page === 1) {
+        gh.ranges.push(pathname.split('/').pop());
+      }
+      const all = [...gh.pulls.map(sha), ...Array.from({ length: gh.filler ?? 0 }, (_, i) => `f${i}`)];
+      const next = new URL(url);
+      next.searchParams.set('page', String(page + 1));
+      return json(
+        { total_commits: all.length, commits: all.slice((page - 1) * 100, page * 100).map((s) => ({ sha: s })) },
+        200,
+        all.length > page * 100 ? { Link: `<${next}>; rel="next"` } : {},
+      );
+    }
+    const [, number, rest] = /^\/repos\/owner\/repo\/issues\/(\d+)\/?(.*)$/.exec(pathname);
+    const issue = gh.issues[number];
+    if (method === 'GET') {
+      return rest === 'comments' ? json(issue.comments) : json({ labels: issue.labels });
+    }
+    const body = init.body ? JSON.parse(init.body) : null;
+    if (rest === 'comments') {
+      gh.writes.push(`comment ${number}`);
+      issue.comments.push({ body: body.body, user: { login: 'triage-bot' } });
+      return json({ html_url: 'https://example.test/c' });
+    }
+    if (method === 'PATCH') {
+      gh.writes.push(`close ${number} ${body.state_reason}`);
+      issue.state = 'CLOSED';
+    } else if (method === 'DELETE') {
+      gh.writes.push(`unlabel ${number}`);
+      issue.labels = issue.labels.filter((l) => l !== decodeURIComponent(rest.split('/')[1]));
+    } else {
+      gh.writes.push(`label ${number} ${body.labels}`);
+      issue.labels.push(...body.labels);
+    }
+    return json({});
+  };
+  return gh;
+}
+
+const pull = (number, closes, more = {}) => ({ number, closes, ...more });
+const relabel = (n, status) => [`unlabel ${n}`, `label ${n} status/${status}`];
+const stableWrites = (n) => [`comment ${n}`, ...relabel(n, 'released'), `close ${n} completed`];
+const betaWrites = (n) => [`comment ${n}`, ...relabel(n, 'in-beta')];
+const BETA_TEXT =
+  'The change for this issue is in the beta release [v2](https://example.test/releases/v2), which you can try now. ' +
+  'We will post here again when it is in a stable release.\n\n<!-- clagentic-triage:release version=v2 -->';
+const STABLE_TEXT =
+  'The change for this issue is released in [v3](https://example.test/releases/v3).' +
+  '\n\n<!-- clagentic-triage:release version=v3 -->';
+
+describe('release step', () => {
+  let dir;
+  let realFetch;
+
+  beforeEach(async () => {
+    dir = await mkdtemp(join(tmpdir(), 'release-step-'));
+    realFetch = globalThis.fetch;
+    for (const name of ['log', 'warn', 'error']) {
+      mock.method(console, name, () => {});
+    }
+  });
+
+  afterEach(async () => {
+    globalThis.fetch = realFetch;
+    mock.restoreAll();
+    mock.timers.reset();
+    await rm(dir, { recursive: true, force: true });
+  });
+
+  const config = () => makeConfig({ github_token: () => 'test-token', lifecycle_state: join(dir, 'state.json') });
+  function repo(data) {
+    const gh = makeReleaseRepo(data);
+    globalThis.fetch = gh.fetch;
+    return gh;
+  }
+  const cycle = (state = createLifecycleBackoffState()) => runLifecycleCycle(config(), githubAdapter, routeEvent, state);
+
+  it('AC1-AC3: a beta comments and sets in-beta, the stable release releases and closes, notes are not read', async () => {
+    const gh = repo({ pulls: [pull(1, [42])], notes: 'Closes #8, closes [#421](https://example.test/issues/421)' });
+
+    gh.releases.push(gh.beta);
+    await cycle();
+    assert.deepEqual(gh.writes, betaWrites(42));
+    assert.deepEqual(gh.issues[42].labels, ['status/in-beta']);
+    assert.equal(gh.issues[42].comments[0].body, BETA_TEXT);
+
+    gh.writes.length = 0;
+    gh.releases.push(gh.stable);
+    await cycle();
+    await cycle();
+
+    assert.deepEqual(gh.writes, stableWrites(42));
+    assert.equal(gh.issues[42].comments[1].body, STABLE_TEXT);
+    assert.deepEqual(gh.issues[42].labels, ['status/released']);
+    assert.deepEqual(gh.ranges, ['v1...v2', 'v1...v3']);
+    assert.ok(!gh.reads.some((r) => /issues\/(8|421)\b/.test(r)));
+  });
+
+  const TOLD = [
+    ['AC4: a link added after the merge by somebody else counts', { editor: 'maintainer' }, true],
+    ['AC4: one added by an author with rights counts', { editor: 'outsider', association: 'COLLABORATOR' }, true],
+    ['AC4: one added by an author without rights does not', { editor: 'outsider' }, false],
+    ['a pull request whose merge commit is outside the range does not count', { mergeCommit: 'elsewhere' }, false],
+  ];
+  for (const [title, more, told] of TOLD) {
+    it(title, async () => {
+      const gh = repo({ pulls: [pull(1, [42], more)] });
+      gh.releases.push(gh.stable);
+      await cycle();
+      assert.deepEqual(gh.writes, told ? stableWrites(42) : []);
+    });
+  }
+
+  for (const newProcess of [false, true]) {
+    it(`AC5: a server error at one of three issues is retried alone (new process: ${newProcess})`, async () => {
+      mock.timers.enable({ apis: ['Date'], now: Date.now() });
+      const gh = repo({ pulls: [pull(1, [41]), pull(2, [42]), pull(3, [43])] });
+      gh.releases.push(gh.stable);
+      gh.fail['POST /repos/owner/repo/issues/42/comments'] = [{}, 500];
+      const state = createLifecycleBackoffState();
+
+      assert.equal((await cycle(state)).failed, 1);
+      assert.deepEqual(gh.writes, [...stableWrites(41), ...stableWrites(43)]);
+
+      gh.fail = {};
+      gh.writes.length = 0;
+      mock.timers.setTime(Date.now() + 61_000);
+      await cycle(newProcess ? createLifecycleBackoffState() : state);
+
+      assert.deepEqual(gh.writes, stableWrites(42));
+      assert.deepEqual(Object.values(gh.issues).map((i) => i.comments.length), [1, 1, 1]);
+    });
+  }
+
+  it("AC6: a stranger's comment holding the mark suppresses nothing", async () => {
+    const forged = { body: STABLE_TEXT, user: { login: 'someone' } };
+    const gh = repo({ pulls: [pull(1, [42])], issues: { 42: { comments: [forged] } } });
+    gh.releases.push(gh.stable);
+    await cycle();
+    assert.deepEqual(gh.writes, stableWrites(42));
+  });
+
+  it('AC7: releases recorded by the version before are done, also after a retried merge', async () => {
+    const gh = repo({ pulls: [pull(1, [42])] });
+    gh.releases.push(gh.beta, gh.stable);
+    const done = Object.fromEntries(gh.releases.map((r) => [`release-${r.id}`, 'a'.repeat(64)]));
+    const rec = { since: ago(100), baseline: ago(100), done, retry: {} };
+    await writeFile(join(dir, 'state.json'), JSON.stringify({ version: 1, repos: { 'owner/repo': rec } }));
+
+    const result = await cycle();
+
+    assert.equal(result.already_done, 3);
+    assert.deepEqual(gh.writes, []);
+    assert.deepEqual(gh.ranges, []);
+  });
+
+  it('AC8: closed and unreachable issues', async () => {
+    const gh = repo({
+      pulls: [pull(1, [41, 42, 43, 44])],
+      issues: {
+        41: { state: 'CLOSED', stateReason: 'NOT_PLANNED' },
+        42: { state: 'CLOSED', stateReason: 'COMPLETED' },
+        43: {},
+        44: {},
+      },
+    });
+    gh.releases.push(gh.stable);
+    gh.fail['GET /repos/owner/repo/issues/43/comments'] = [{ message: 'This issue was deleted' }, 410];
+    gh.fail['POST /repos/owner/repo/issues/44/comments'] = [{ message: 'Unable to create comment because issue is locked.' }, 403];
+
+    const result = await cycle();
+
+    assert.deepEqual(gh.writes, stableWrites(42).slice(0, 3));
+    assert.deepEqual([result.releases, result.failed], [1, 0]);
+  });
+
+  it('AC11: reads every page of 1200 commits; a rate limit stops the cycle and loses nothing', async () => {
+    mock.timers.enable({ apis: ['Date'], now: Date.now() });
+    const gh = repo({ pulls: [pull(1, [41]), pull(2, [42])] });
+    gh.filler = 1198;
+    gh.releases.push(gh.stable);
+    gh.fail['POST /repos/owner/repo/issues/42/comments'] = [{}, 403, { 'Retry-After': '30' }];
+    const state = createLifecycleBackoffState();
+
+    const limited = await cycle(state);
+    assert.equal(limited.rate_limited, true);
+    assert.equal(state.backoffUntilMs, Date.now() + 30_000);
+    assert.equal(gh.reads.filter((r) => r.includes('/compare/')).length, 12);
+    assert.equal(gh.reads.filter((r) => r === 'POST /graphql').length, 30);
+
+    gh.fail = {};
+    gh.writes.length = 0;
+    mock.timers.setTime(Date.now() + 31_000);
+    await cycle(state);
+    assert.deepEqual(gh.writes, stableWrites(42));
+  });
+
+  it('AC13: a merge sets awaiting-release over in-beta, the further beta sets it back', async () => {
+    const gh = repo({ pulls: [pull(1, [42])] });
+    gh.releases.push(gh.beta);
+    await cycle();
+
+    gh.pulls = [pull(5, [42])];
+    const merged = { id: 'owner/repo#5', type: 'pr', repo: 'owner/repo', number: 5, metadata: { merged: true, base_ref: 'main', default_branch: 'main' } };
+    await routeEvent(config(), merged, githubAdapter);
+    assert.deepEqual(gh.issues[42].labels, ['status/awaiting-release']);
+
+    gh.releases.push({ ...gh.beta, id: 4, tag_name: 'v4', published_at: ago(1) });
+    await cycle();
+
+    assert.deepEqual(gh.issues[42].labels, ['status/in-beta']);
+    assert.equal(gh.issues[42].comments.length, 2);
+  });
+
+  const KEPT = [
+    ['AC14: a vocabulary without in-beta gets the comment and no label', ['awaiting-release', 'released'], 'status/awaiting-release'],
+    ['AC14: an issue that carries released keeps it at a prerelease', ['in-beta', 'released'], 'status/released'],
+  ];
+  for (const [title, status_values, label] of KEPT) {
+    it(title, async () => {
+      const gh = repo({ pulls: [pull(1, [42])], issues: { 42: { labels: [label] } } });
+      gh.releases.push(gh.beta);
+      const own = { ...config(), labels: { ...makeConfig().labels, status_values } };
+
+      await runLifecycleCycle(own, githubAdapter, routeEvent, createLifecycleBackoffState());
+
+      assert.deepEqual(gh.writes, ['comment 42']);
+      assert.deepEqual(gh.issues[42].labels, [label]);
+    });
+  }
+
+  it('two deliveries of one release at once post one comment', async () => {
+    const gh = repo({ pulls: [pull(1, [42])] });
+    gh.releases.push(gh.beta);
+    const event = await githubAdapter.get_release_by_tag(config(), 'owner/repo', 'v2');
+
+    await Promise.all([1, 2].map(() => applyReleaseTransition(config(), githubAdapter, event)));
+
+    assert.deepEqual(gh.writes, betaWrites(42));
+  });
+
+  it('counts only the App bot as its own comment under App auth', async () => {
+    const app = { source: { github_app_id: '123' } };
+    const own = (user, via) => githubAdapter.is_own_comment(app, { user: { type: user }, performed_via_github_app: via });
+    assert.deepEqual(
+      await Promise.all([
+        own('Bot', { id: 123 }),
+        own('Bot', { client_id: '123' }),
+        own('User', { id: 123 }),
+        own('Bot', { id: 9 }),
+        own('User', null),
+      ]),
+      [true, true, false, false, false],
+    );
+  });
+
+  it('AC9: release-notice prints on a dry run, posts once, then nothing', async (t) => {
+    const gh = repo({ pulls: [pull(1, [42])] });
+    gh.releases.push(gh.stable);
+    const configPath = join(dir, 'config.json');
+    const stateFile = join(dir, 'state.json');
+    await writeFile(configPath, JSON.stringify({ source: { repos: ['owner/repo'] }, lifecycle_state: stateFile }));
+    const record = JSON.stringify({ version: 1, repos: { 'owner/repo': { since: ago(9), baseline: ago(1), done: { 'release-3': 'x' }, retry: {} } } });
+    await writeFile(stateFile, record);
+    const saved = { ...process.env };
+    process.env.HOME = dir;
+    process.env.CLAGENTIC_TRIAGE_GITHUB_TOKEN = 'test-token';
+    delete process.env.CLAGENTIC_TRIAGE_ENV_FILE;
+    t.after(() => { process.env = saved; });
+    let printed = '';
+    const write = process.stdout.write.bind(process.stdout);
+    mock.method(process.stdout, 'write', (chunk, ...rest) =>
+      (typeof chunk === 'string' ? ((printed += chunk), true) : write(chunk, ...rest)));
+    const run = (...flags) => main(['node', 'cli', 'release-notice', ...flags, 'owner/repo', 'v3', '--config', configPath]);
+
+    await run('--dry-run');
+    assert.deepEqual(gh.writes, []);
+    assert.ok(printed.includes('owner/repo#42: comment, label released, close as completed\n'));
+    assert.ok(printed.includes('The change for this issue is released in [v3](https://example.test/releases/v3).\n'));
+
+    await run();
+    await run();
+
+    assert.deepEqual(gh.writes, stableWrites(42));
+    assert.equal(await readFile(stateFile, 'utf8'), record);
   });
 });
