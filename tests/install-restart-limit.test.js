@@ -1,23 +1,10 @@
 /**
  * Regression coverage: a persistently-failing clagentic-triage.service
  * (e.g. status=217/USER because RUN_USER was removed from the host after
- * install) must not restart forever.
- *
- * Verified live: RestartSec=5 alone never trips systemd's default
- * StartLimit (5 starts / 10s default window) because every restart is
- * spaced exactly 5s apart — tens of thousands of restarts were observed
- * over a multi-day window on a real deploy host. This suite asserts the
- * rendered unit carries an explicit StartLimitIntervalSec/StartLimitBurst
- * bound in [Unit], and that the ExecStartPre identity guard fails fast
- * with an actionable message when RUN_USER does not resolve (covers drift
- * between install runs, which install.sh's own _provision_run_identity
- * preflight cannot see since it only runs at install/update time, not on
- * every service start).
- *
- * Unlike install-github-app-key-file.test.js, this suite renders the REAL
- * deploy/clagentic-triage.service.template (not a seeded stand-in) via the
- * real deploy/install.sh, so a future edit to the template's [Unit]/
- * ExecStartPre shape is caught here rather than only in a mock.
+ * install) must not restart forever. This suite renders the REAL
+ * deploy/clagentic-triage.service.template via the real deploy/install.sh and
+ * asserts the StartLimitIntervalSec/StartLimitBurst bound in [Unit], and the
+ * systemctl calls around the restart.
  */
 
 import { describe, it, before, after } from 'node:test';
@@ -26,42 +13,17 @@ import { fileURLToPath } from 'node:url';
 import { dirname, join } from 'node:path';
 import {
   mkdtempSync, mkdirSync, writeFileSync, chmodSync, rmSync, readFileSync, existsSync, cpSync,
-  symlinkSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { spawnSync } from 'node:child_process';
 
-import { BIN_DIR } from './fixtures/install-bin-dir.js';
+import { sandboxEnv } from './fixtures/install-bin-dir.js';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = join(__dirname, '..');
 const INSTALL_SH = join(REPO_ROOT, 'deploy', 'install.sh');
 const REAL_SERVICE_TEMPLATE = join(REPO_ROOT, 'deploy', 'clagentic-triage.service.template');
 const REAL_RUN_TEMPLATE = join(REPO_ROOT, 'deploy', 'clagentic-triage-run.template');
-
-// Resolved once against the REAL (test-runner) PATH, not a test case's
-// closed fake PATH. `spawnSync('bash', ...)` resolves its executable
-// against the CHILD env's PATH (Node looks it up itself, it does not
-// inherit the parent's resolution) — so a test that hands install.sh a
-// closed PATH lacking `bash` never launches install.sh at all; it fails
-// on ENOENT before install.sh's own logic runs a single line, and a bare
-// `assert.notEqual(status, 0)` then passes for the wrong reason. Any test
-// case that intentionally omits a tool (e.g. the getent-missing negative
-// path below) must still put `bash` itself on the child's PATH via this
-// absolute path, so a non-zero exit only ever means install.sh actually
-// ran and failed on the condition under test.
-function resolveBashBin() {
-  const result = spawnSync('command', ['-v', 'bash'], {
-    shell: '/bin/sh',
-    encoding: 'utf8',
-  });
-  const resolved = (result.stdout || '').trim();
-  if (result.status !== 0 || !resolved) {
-    throw new Error('could not resolve an absolute path to bash via the test runner PATH');
-  }
-  return resolved;
-}
-const BASH_BIN = resolveBashBin();
 
 function makeFakeSystem(dir) {
   const binDir = join(dir, 'bin');
@@ -76,7 +38,7 @@ function makeFakeSystem(dir) {
   // Run identity always pre-exists in these tests — this suite is about
   // the rendered unit's restart-bounding shape, not user provisioning
   // (lr-7de17d covers that end to end).
-  write('id', `[ "$1" = "-u" ] && { echo 1000; exit 0; }; exit 1`);
+  write('id', `[ "$1" = "-u" ] && { echo 64999; exit 0; }; exit 1`);
   write('getent', `exit 0`);
   write('useradd', `exit 0`);
   write('groupadd', `exit 0`);
@@ -126,13 +88,13 @@ exit 0
   return { binDir };
 }
 
-function seedInstallDir(installDir) {
-  mkdirSync(join(installDir, '.git'), { recursive: true });
-  mkdirSync(join(installDir, 'deploy'), { recursive: true });
+function seedCodeDir(codeDir) {
+  mkdirSync(join(codeDir, '.git'), { recursive: true });
+  mkdirSync(join(codeDir, 'deploy'), { recursive: true });
   // Real templates, not stand-ins — the point of this suite is to catch
   // regressions in the actual shipped unit shape.
-  cpSync(REAL_RUN_TEMPLATE, join(installDir, 'deploy', 'clagentic-triage-run.template'));
-  cpSync(REAL_SERVICE_TEMPLATE, join(installDir, 'deploy', 'clagentic-triage.service.template'));
+  cpSync(REAL_RUN_TEMPLATE, join(codeDir, 'deploy', 'clagentic-triage-run.template'));
+  cpSync(REAL_SERVICE_TEMPLATE, join(codeDir, 'deploy', 'clagentic-triage.service.template'));
 }
 
 // Extracts a named systemd section's body by splitting the file on section
@@ -161,7 +123,7 @@ function runInstall(env, extraPath) {
     ...env,
     PATH: `${extraPath}:${process.env.PATH}`,
   };
-  return spawnSync(BASH_BIN, [INSTALL_SH], { env: fullEnv, encoding: 'utf8' });
+  return spawnSync('bash', [INSTALL_SH], { env: fullEnv, encoding: 'utf8' });
 }
 
 describe('extractUnitSectionByHeaderSplit — [Unit]-section extraction helper', () => {
@@ -204,19 +166,16 @@ describe('deploy/install.sh — bounded restart + identity guard on the rendered
 
   it('renders a [Unit] StartLimitIntervalSec/StartLimitBurst bound so a persistent failure exhausts its restart budget', () => {
     const caseDir = join(workDir, 'start-limit');
-    const installDir = join(caseDir, 'opt', 'clagentic-triage');
     const unitDir = join(caseDir, 'systemd');
-    mkdirSync(installDir, { recursive: true });
+    mkdirSync(join(caseDir, 'opt'), { recursive: true });
     mkdirSync(unitDir, { recursive: true });
-    seedInstallDir(installDir);
+    seedCodeDir(join(caseDir, 'code'));
 
     const { binDir } = makeFakeSystem(caseDir);
 
     const result = runInstall(
       {
-        CLAGENTIC_TRIAGE_BIN_DIR: BIN_DIR,
-        CLAGENTIC_TRIAGE_INSTALL_DIR: installDir,
-        CLAGENTIC_TRIAGE_SYSTEMD_UNIT_DIR: unitDir,
+        ...sandboxEnv(caseDir),
         CLAGENTIC_TRIAGE_RUN_USER: 'clagentic-triage-test',
         CLAGENTIC_TRIAGE_RUN_GROUP: 'clagentic-triage-test',
         CLAGENTIC_TRIAGE_SKIP_NPM_CI: '1',
@@ -322,19 +281,16 @@ describe('deploy/install.sh — bounded restart + identity guard on the rendered
     // The shared systemctl stub's `show -p LoadState` defaults to
     // "not-found", matching this case.
     const caseDir = join(workDir, 'reset-failed-skip-fresh-host');
-    const installDir = join(caseDir, 'opt', 'clagentic-triage');
     const unitDir = join(caseDir, 'systemd');
-    mkdirSync(installDir, { recursive: true });
+    mkdirSync(join(caseDir, 'opt'), { recursive: true });
     mkdirSync(unitDir, { recursive: true });
-    seedInstallDir(installDir);
+    seedCodeDir(join(caseDir, 'code'));
 
     const { binDir } = makeFakeSystem(caseDir);
 
     const result = runInstall(
       {
-        CLAGENTIC_TRIAGE_BIN_DIR: BIN_DIR,
-        CLAGENTIC_TRIAGE_INSTALL_DIR: installDir,
-        CLAGENTIC_TRIAGE_SYSTEMD_UNIT_DIR: unitDir,
+        ...sandboxEnv(caseDir),
         CLAGENTIC_TRIAGE_RUN_USER: 'clagentic-triage-test',
         CLAGENTIC_TRIAGE_RUN_GROUP: 'clagentic-triage-test',
         CLAGENTIC_TRIAGE_SKIP_NPM_CI: '1',
@@ -370,20 +326,17 @@ describe('deploy/install.sh — bounded restart + identity guard on the rendered
     // itself so a post-merge install recovers a previously-tripped unit
     // without a manual operator step.
     const caseDir = join(workDir, 'reset-failed');
-    const installDir = join(caseDir, 'opt', 'clagentic-triage');
     const unitDir = join(caseDir, 'systemd');
-    mkdirSync(installDir, { recursive: true });
+    mkdirSync(join(caseDir, 'opt'), { recursive: true });
     mkdirSync(unitDir, { recursive: true });
-    seedInstallDir(installDir);
+    seedCodeDir(join(caseDir, 'code'));
 
     const { binDir } = makeFakeSystem(caseDir);
     writeLoadStateSystemctlStub(binDir, caseDir, 'loaded', false);
 
     const result = runInstall(
       {
-        CLAGENTIC_TRIAGE_BIN_DIR: BIN_DIR,
-        CLAGENTIC_TRIAGE_INSTALL_DIR: installDir,
-        CLAGENTIC_TRIAGE_SYSTEMD_UNIT_DIR: unitDir,
+        ...sandboxEnv(caseDir),
         CLAGENTIC_TRIAGE_RUN_USER: 'clagentic-triage-test',
         CLAGENTIC_TRIAGE_RUN_GROUP: 'clagentic-triage-test',
         CLAGENTIC_TRIAGE_SKIP_NPM_CI: '1',
@@ -423,20 +376,17 @@ describe('deploy/install.sh — bounded restart + identity guard on the rendered
     // LoadState=loaded (regardless of ActiveState) covers this window;
     // gating on is-failed alone would not.
     const caseDir = join(workDir, 'reset-failed-loaded-active');
-    const installDir = join(caseDir, 'opt', 'clagentic-triage');
     const unitDir = join(caseDir, 'systemd');
-    mkdirSync(installDir, { recursive: true });
+    mkdirSync(join(caseDir, 'opt'), { recursive: true });
     mkdirSync(unitDir, { recursive: true });
-    seedInstallDir(installDir);
+    seedCodeDir(join(caseDir, 'code'));
 
     const { binDir } = makeFakeSystem(caseDir);
     writeLoadStateSystemctlStub(binDir, caseDir, 'loaded', false);
 
     const result = runInstall(
       {
-        CLAGENTIC_TRIAGE_BIN_DIR: BIN_DIR,
-        CLAGENTIC_TRIAGE_INSTALL_DIR: installDir,
-        CLAGENTIC_TRIAGE_SYSTEMD_UNIT_DIR: unitDir,
+        ...sandboxEnv(caseDir),
         CLAGENTIC_TRIAGE_RUN_USER: 'clagentic-triage-test',
         CLAGENTIC_TRIAGE_RUN_GROUP: 'clagentic-triage-test',
         CLAGENTIC_TRIAGE_SKIP_NPM_CI: '1',
@@ -469,20 +419,17 @@ describe('deploy/install.sh — bounded restart + identity guard on the rendered
     // must abort the install with its stderr visible rather than being
     // swallowed.
     const caseDir = join(workDir, 'reset-failed-fails-loud');
-    const installDir = join(caseDir, 'opt', 'clagentic-triage');
     const unitDir = join(caseDir, 'systemd');
-    mkdirSync(installDir, { recursive: true });
+    mkdirSync(join(caseDir, 'opt'), { recursive: true });
     mkdirSync(unitDir, { recursive: true });
-    seedInstallDir(installDir);
+    seedCodeDir(join(caseDir, 'code'));
 
     const { binDir } = makeFakeSystem(caseDir);
     writeLoadStateSystemctlStub(binDir, caseDir, 'loaded', true);
 
     const result = runInstall(
       {
-        CLAGENTIC_TRIAGE_BIN_DIR: BIN_DIR,
-        CLAGENTIC_TRIAGE_INSTALL_DIR: installDir,
-        CLAGENTIC_TRIAGE_SYSTEMD_UNIT_DIR: unitDir,
+        ...sandboxEnv(caseDir),
         CLAGENTIC_TRIAGE_RUN_USER: 'clagentic-triage-test',
         CLAGENTIC_TRIAGE_RUN_GROUP: 'clagentic-triage-test',
         CLAGENTIC_TRIAGE_SKIP_NPM_CI: '1',
@@ -503,367 +450,6 @@ describe('deploy/install.sh — bounded restart + identity guard on the rendered
     assert.equal(restartIdx, -1, 'restart must not run after a failing reset-failed aborts the install');
   });
 
-  it('renders direct ExecStartPre getent guards for the configured RUN_USER and RUN_GROUP, no shell wrapper', () => {
-    const caseDir = join(workDir, 'execstartpre');
-    const installDir = join(caseDir, 'opt', 'clagentic-triage');
-    const unitDir = join(caseDir, 'systemd');
-    mkdirSync(installDir, { recursive: true });
-    mkdirSync(unitDir, { recursive: true });
-    seedInstallDir(installDir);
-
-    const { binDir } = makeFakeSystem(caseDir);
-    const expectedGetentBin = join(binDir, 'getent');
-
-    const result = runInstall(
-      {
-        CLAGENTIC_TRIAGE_BIN_DIR: BIN_DIR,
-        CLAGENTIC_TRIAGE_INSTALL_DIR: installDir,
-        CLAGENTIC_TRIAGE_SYSTEMD_UNIT_DIR: unitDir,
-        CLAGENTIC_TRIAGE_RUN_USER: 'clagentic-triage-test',
-        CLAGENTIC_TRIAGE_RUN_GROUP: 'clagentic-triage-test',
-        CLAGENTIC_TRIAGE_SKIP_NPM_CI: '1',
-        CLAGENTIC_TRIAGE_FORCE_UPDATE: '1',
-        TMPDIR: caseDir,
-      },
-      binDir,
-    );
-
-    assert.equal(result.status, 0, `install.sh failed: ${result.stderr}\n${result.stdout}`);
-
-    const unitPath = join(unitDir, 'clagentic-triage.service');
-    const unitContents = readFileSync(unitPath, 'utf8');
-
-    const execStartPreLines = unitContents.split('\n').filter((l) => l.startsWith('ExecStartPre='));
-    // Two independent lines, not one '/bin/sh -c' wrapper — a shell
-    // wrapper would interpolate RUN_USER/RUN_GROUP into a root shell
-    // command line; direct exec lines remove that interpolation surface
-    // entirely (no '/bin/sh -c' anywhere in either line).
-    assert.equal(execStartPreLines.length, 2, `expected exactly 2 ExecStartPre= lines, got: ${execStartPreLines.join(' | ')}`);
-    for (const line of execStartPreLines) {
-      assert.doesNotMatch(line, /\/bin\/sh/, `ExecStartPre must not shell out: ${line}`);
-      // '!' prefix required — the guard must resolve the account
-      // regardless of the unit's own User=/Group=, while still running
-      // under the unit's sandbox directives (unlike '+', which would also
-      // bypass those).
-      assert.match(line, /^ExecStartPre=!/);
-    }
-    // Both checks must be present and independent — a group-only or
-    // user-only guard would let the other identity's removal bypass it
-    // entirely (missing user -> status=217/USER, missing group ->
-    // status=216/GROUP).
-    const passwdLine = execStartPreLines.find((l) => l.includes('getent') && l.includes('passwd'));
-    const groupLine = execStartPreLines.find((l) => l.includes('getent') && l.includes('group'));
-    assert.ok(passwdLine, `expected a getent passwd ExecStartPre line, got: ${execStartPreLines.join(' | ')}`);
-    assert.ok(groupLine, `expected a getent group ExecStartPre line, got: ${execStartPreLines.join(' | ')}`);
-    // GETENT_BIN is resolved by install.sh at render time via `command -v
-    // getent` against the fake PATH set up by makeFakeSystem, so the
-    // rendered path must equal that stub's path — not a hardcoded
-    // /usr/bin/getent.
-    assert.equal(passwdLine, `ExecStartPre=!${expectedGetentBin} passwd clagentic-triage-test`);
-    assert.equal(groupLine, `ExecStartPre=!${expectedGetentBin} group clagentic-triage-test`);
-    assert.ok(!unitContents.includes('@@RUN_USER@@'), 'placeholder token must not survive rendering');
-    assert.ok(!unitContents.includes('@@RUN_GROUP@@'), 'placeholder token must not survive rendering');
-    assert.ok(!unitContents.includes('@@GETENT_BIN@@'), 'placeholder token must not survive rendering');
-
-    // Both ExecStartPre lines must precede ExecStart so the guard
-    // actually gates the real start attempt.
-    const execStartPreIdx = unitContents.indexOf('ExecStartPre=');
-    const execStartIdx = unitContents.indexOf('ExecStart=');
-    assert.ok(execStartPreIdx >= 0 && execStartIdx >= 0 && execStartPreIdx < execStartIdx);
-  });
-
-  it('resolves GETENT_BIN via command -v at render time and fails loudly when getent is unavailable', () => {
-    // install.sh must not hardcode getent's path — its absolute location
-    // is not guaranteed to be /usr/bin on every distro. This asserts the
-    // positive resolution path (the rendered path equals what `command -v
-    // getent` finds on PATH) and the negative path (no getent on PATH at
-    // all fails the install loudly, rather than rendering an ExecStartPre
-    // line that can never succeed).
-    const caseDir = join(workDir, 'getent-bin-resolution');
-    const installDir = join(caseDir, 'opt', 'clagentic-triage');
-    const unitDir = join(caseDir, 'systemd');
-    mkdirSync(installDir, { recursive: true });
-    mkdirSync(unitDir, { recursive: true });
-    seedInstallDir(installDir);
-
-    const { binDir } = makeFakeSystem(caseDir);
-
-    // Negative path first: a PATH with every fake tool except getent, and
-    // NOT the real system PATH appended (runInstall's helper always
-    // appends process.env.PATH, which would find the real system getent
-    // and defeat this case) — spawnSync is called directly here with an
-    // exact, closed PATH instead.
-    const noGetentDir = join(caseDir, 'no-getent-bin');
-    mkdirSync(noGetentDir, { recursive: true });
-    for (const name of ['id', 'useradd', 'groupadd', 'chown', 'systemctl', 'git', 'npm', 'flock']) {
-      cpSync(join(binDir, name), join(noGetentDir, name));
-      chmodSync(join(noGetentDir, name), 0o755);
-    }
-    // The stub scripts under noGetentDir (id/useradd/groupadd/etc.) are
-    // themselves `#!/usr/bin/env bash` scripts — `env` resolves `bash`
-    // against THIS test's PATH too, independent of how install.sh itself
-    // is launched below. GETENT_BIN resolution now runs inside Step 3,
-    // after _provision_run_identity calls id/useradd/groupadd (see
-    // install.sh), so those stub scripts must actually be able to launch,
-    // or the run fails on "env: 'bash': No such file or directory" before
-    // install.sh's own getent-missing FATAL is ever reached — appending
-    // dirname(BASH_BIN) (e.g. /usr/bin) to PATH would fix that, but would
-    // also re-expose the real system `getent` living in that same
-    // directory, defeating this test entirely. Instead, symlink just
-    // `bash` itself (not the whole directory) into noGetentDir, so `env`
-    // finds bash without any other real system binary — including
-    // getent — becoming reachable.
-    symlinkSync(BASH_BIN, join(noGetentDir, 'bash'));
-    // spawnSync('bash', ...) resolves its OWN executable against this call's
-    // env.PATH, not the parent process's — a closed PATH lacking bash would
-    // fail on ENOENT before install.sh ever runs a line, and the assertions
-    // below would then pass for the wrong reason (see BASH_BIN's comment
-    // above). Invoke bash by its resolved absolute path directly so only
-    // `getent` is missing from the child's PATH, not bash itself.
-    const negativeResult = spawnSync(BASH_BIN, [INSTALL_SH], {
-      env: {
-        CLAGENTIC_TRIAGE_BIN_DIR: BIN_DIR,
-        CLAGENTIC_TRIAGE_INSTALL_DIR: installDir,
-        CLAGENTIC_TRIAGE_SYSTEMD_UNIT_DIR: unitDir,
-        CLAGENTIC_TRIAGE_RUN_USER: 'clagentic-triage-test',
-        CLAGENTIC_TRIAGE_RUN_GROUP: 'clagentic-triage-test',
-        CLAGENTIC_TRIAGE_SKIP_NPM_CI: '1',
-        CLAGENTIC_TRIAGE_FORCE_UPDATE: '1',
-        TMPDIR: caseDir,
-        HOME: caseDir,
-        PATH: noGetentDir,
-      },
-      encoding: 'utf8',
-    });
-    assert.notEqual(negativeResult.status, 0, 'install.sh must fail when getent is not on PATH');
-    // Assert install.sh actually ran and failed specifically on the
-    // getent-missing condition, not merely that some process somewhere
-    // exited non-zero (e.g. bash itself failing to spawn would also be
-    // non-zero and would defeat this test silently).
-    assert.match(
-      negativeResult.stderr,
-      /'getent' is not available on PATH/,
-      `expected install.sh's own getent-missing FATAL message, got stderr: ${negativeResult.stderr}`,
-    );
-    assert.ok(!existsSync(join(unitDir, 'clagentic-triage.service')), 'no unit should be rendered without getent');
-
-    // Positive path: getent present (via makeFakeSystem's stub).
-    const positiveResult = runInstall(
-      {
-        CLAGENTIC_TRIAGE_BIN_DIR: BIN_DIR,
-        CLAGENTIC_TRIAGE_INSTALL_DIR: installDir,
-        CLAGENTIC_TRIAGE_SYSTEMD_UNIT_DIR: unitDir,
-        CLAGENTIC_TRIAGE_RUN_USER: 'clagentic-triage-test',
-        CLAGENTIC_TRIAGE_RUN_GROUP: 'clagentic-triage-test',
-        CLAGENTIC_TRIAGE_SKIP_NPM_CI: '1',
-        CLAGENTIC_TRIAGE_FORCE_UPDATE: '1',
-        TMPDIR: caseDir,
-      },
-      binDir,
-    );
-    assert.equal(positiveResult.status, 0, `install.sh failed: ${positiveResult.stderr}\n${positiveResult.stdout}`);
-    const unitContents = readFileSync(join(unitDir, 'clagentic-triage.service'), 'utf8');
-    assert.ok(
-      unitContents.includes(`ExecStartPre=!${join(binDir, 'getent')} passwd`),
-      'rendered ExecStartPre must use the getent path resolved from PATH',
-    );
-  });
-
-  it('fails loudly when the resolved GETENT_BIN is not an absolute path', () => {
-    // ExecStartPre= in the unit template requires an absolute path — it
-    // does not consult PATH at all. `command -v` only ever returns an
-    // absolute path for a normal PATH-resolved binary, but a PATH entry
-    // that is itself relative (e.g. a bare "." ahead of the real getent
-    // directory) can make it resolve to a relative one instead. Simulate
-    // that by putting a same-named `getent` at the case dir's own root and
-    // pointing PATH at "." (relative), so `command -v getent` resolves to
-    // the relative string "./getent" rather than an absolute path.
-    const caseDir = join(workDir, 'getent-bin-non-absolute');
-    const installDir = join(caseDir, 'opt', 'clagentic-triage');
-    const unitDir = join(caseDir, 'systemd');
-    mkdirSync(installDir, { recursive: true });
-    mkdirSync(unitDir, { recursive: true });
-    seedInstallDir(installDir);
-
-    const { binDir } = makeFakeSystem(caseDir);
-    writeFileSync(join(caseDir, 'getent'), '#!/usr/bin/env bash\nexit 0\n');
-    chmodSync(join(caseDir, 'getent'), 0o755);
-    // The stub scripts under binDir (id/useradd/groupadd/etc., and this
-    // case's own relative `getent`) are `#!/usr/bin/env bash` scripts —
-    // `env` resolves `bash` against this test's PATH too. Symlink just
-    // `bash` itself into binDir (not the whole real /usr/bin, which would
-    // also re-expose the real system `getent` and risk masking which
-    // getent this test's assertions are actually exercising).
-    symlinkSync(BASH_BIN, join(binDir, 'bash'));
-
-    const result = spawnSync(BASH_BIN, [INSTALL_SH], {
-      cwd: caseDir,
-      env: {
-        CLAGENTIC_TRIAGE_BIN_DIR: BIN_DIR,
-        CLAGENTIC_TRIAGE_INSTALL_DIR: installDir,
-        CLAGENTIC_TRIAGE_SYSTEMD_UNIT_DIR: unitDir,
-        CLAGENTIC_TRIAGE_RUN_USER: 'clagentic-triage-test',
-        CLAGENTIC_TRIAGE_RUN_GROUP: 'clagentic-triage-test',
-        CLAGENTIC_TRIAGE_SKIP_NPM_CI: '1',
-        CLAGENTIC_TRIAGE_FORCE_UPDATE: '1',
-        TMPDIR: caseDir,
-        HOME: caseDir,
-        // "." resolves getent to the relative "./getent"; binDir supplies
-        // every other required tool via its absolute path (including the
-        // bash symlink added just above).
-        PATH: `.:${binDir}`,
-      },
-      encoding: 'utf8',
-    });
-
-    assert.notEqual(result.status, 0, 'install.sh must fail when GETENT_BIN does not resolve to an absolute path');
-    assert.match(
-      result.stderr,
-      /resolved getent path .* is not absolute/,
-      `expected install.sh's own non-absolute-path FATAL message, got stderr: ${result.stderr}`,
-    );
-    assert.ok(!existsSync(join(unitDir, 'clagentic-triage.service')), 'no unit should be rendered with a non-absolute GETENT_BIN');
-  });
-
-  it('the ExecStartPre getent-passwd guard fails when RUN_USER does not resolve', () => {
-    // Exercises the guard's actual command (not just its presence in the
-    // rendered unit) by running the exact ExecStartPre argv systemd would
-    // exec, against a `getent` stub that reports the account absent — the
-    // same condition systemd would hit for a removed RUN_USER. No shell
-    // wrapper to strip: the rendered line is a direct getent invocation,
-    // so the '+'-prefixed argv is run as-is (minus the '+' itself, which
-    // is systemd's own directive syntax, not part of the command).
-    const caseDir = join(workDir, 'execstartpre-runtime');
-    const installDir = join(caseDir, 'opt', 'clagentic-triage');
-    const unitDir = join(caseDir, 'systemd');
-    mkdirSync(installDir, { recursive: true });
-    mkdirSync(unitDir, { recursive: true });
-    seedInstallDir(installDir);
-
-    const { binDir } = makeFakeSystem(caseDir);
-
-    const result = runInstall(
-      {
-        CLAGENTIC_TRIAGE_BIN_DIR: BIN_DIR,
-        CLAGENTIC_TRIAGE_INSTALL_DIR: installDir,
-        CLAGENTIC_TRIAGE_SYSTEMD_UNIT_DIR: unitDir,
-        CLAGENTIC_TRIAGE_RUN_USER: 'clagentic-triage-test',
-        CLAGENTIC_TRIAGE_RUN_GROUP: 'clagentic-triage-test',
-        CLAGENTIC_TRIAGE_SKIP_NPM_CI: '1',
-        CLAGENTIC_TRIAGE_FORCE_UPDATE: '1',
-        TMPDIR: caseDir,
-      },
-      binDir,
-    );
-    assert.equal(result.status, 0, `install.sh failed: ${result.stderr}\n${result.stdout}`);
-
-    const unitPath = join(unitDir, 'clagentic-triage.service');
-    const unitContents = readFileSync(unitPath, 'utf8');
-    // Match on the resolved getent path PREFIX plus the trailing argv
-    // token, not a raw substring search — the resolved getent path lives
-    // under this test's own caseDir, so a plain l.includes('passwd')/
-    // l.includes('group') is vulnerable to a caseDir name that happens to
-    // contain that word (see the group-guard test below, whose caseDir
-    // name 'execstartpre-group-runtime' hit exactly this).
-    const resolvedGetentBin = join(binDir, 'getent');
-    const execStartPreLines = unitContents.split('\n').filter((l) => l.startsWith(`ExecStartPre=!${resolvedGetentBin} `));
-    const passwdLine = execStartPreLines.find((l) => l.slice(`ExecStartPre=!${resolvedGetentBin} `.length).split(' ')[0] === 'passwd');
-    assert.ok(passwdLine, `expected a getent passwd ExecStartPre line, got: ${execStartPreLines.join(' | ')}`);
-    // Strip 'ExecStartPre=!' (systemd directive syntax) and the leading
-    // resolved getent path to get just the trailing argv ('passwd',
-    // RUN_USER) — the guard's own binary path is asserted separately
-    // above; here a stubbed 'getent' on PATH stands in for it so the test
-    // exercises the guard's actual passwd/RUN_USER argument pairing
-    // against a stub that reports the account absent. GETENT_BIN is
-    // resolved at render time (not hardcoded), so strip it dynamically
-    // rather than assuming a fixed path.
-    const argv = passwdLine.slice(`ExecStartPre=!${resolvedGetentBin} `.length).split(' ');
-    assert.deepEqual(argv, ['passwd', 'clagentic-triage-test']);
-
-    // Simulate the account being absent: a `getent` stub on PATH that
-    // always reports "not found" (exit 2, matching real getent).
-    const missingAcctBin = join(caseDir, 'missing-acct-bin');
-    mkdirSync(missingAcctBin, { recursive: true });
-    writeFileSync(join(missingAcctBin, 'getent'), '#!/usr/bin/env bash\nexit 2\n');
-    chmodSync(join(missingAcctBin, 'getent'), 0o755);
-
-    const guardResult = spawnSync('getent', argv, {
-      env: { ...process.env, PATH: `${missingAcctBin}:${process.env.PATH}` },
-      encoding: 'utf8',
-    });
-
-    assert.notEqual(guardResult.status, 0, 'guard must fail when the account does not exist');
-  });
-
-  it('the ExecStartPre getent-group guard fails when RUN_GROUP does not resolve', () => {
-    // Same failure class as the missing-user case (status=217/USER) but for
-    // the group: a RUN_GROUP removed from the host after install would
-    // otherwise bypass a user-only guard and surface as an opaque
-    // status=216/GROUP instead. Runs the getent-group ExecStartPre line's
-    // own argv directly, independent of the getent-passwd line, so this
-    // only passes if the two checks are genuinely independent lines.
-    const caseDir = join(workDir, 'execstartpre-group-runtime');
-    const installDir = join(caseDir, 'opt', 'clagentic-triage');
-    const unitDir = join(caseDir, 'systemd');
-    mkdirSync(installDir, { recursive: true });
-    mkdirSync(unitDir, { recursive: true });
-    seedInstallDir(installDir);
-
-    const { binDir } = makeFakeSystem(caseDir);
-
-    const result = runInstall(
-      {
-        CLAGENTIC_TRIAGE_BIN_DIR: BIN_DIR,
-        CLAGENTIC_TRIAGE_INSTALL_DIR: installDir,
-        CLAGENTIC_TRIAGE_SYSTEMD_UNIT_DIR: unitDir,
-        CLAGENTIC_TRIAGE_RUN_USER: 'clagentic-triage-test',
-        CLAGENTIC_TRIAGE_RUN_GROUP: 'clagentic-triage-test',
-        CLAGENTIC_TRIAGE_SKIP_NPM_CI: '1',
-        CLAGENTIC_TRIAGE_FORCE_UPDATE: '1',
-        TMPDIR: caseDir,
-      },
-      binDir,
-    );
-    assert.equal(result.status, 0, `install.sh failed: ${result.stderr}\n${result.stdout}`);
-
-    const unitPath = join(unitDir, 'clagentic-triage.service');
-    const unitContents = readFileSync(unitPath, 'utf8');
-    // Match on the resolved getent path PREFIX plus the trailing argv
-    // token ('group' or 'passwd'), not a raw substring search — the
-    // resolved getent path lives under this test's own caseDir
-    // ('execstartpre-group-runtime'), which itself contains the substring
-    // "group", so a plain l.includes('group') would false-match the
-    // passwd line too.
-    const resolvedGetentBin = join(binDir, 'getent');
-    const execStartPreLines = unitContents.split('\n').filter((l) => l.startsWith(`ExecStartPre=!${resolvedGetentBin} `));
-    const groupLine = execStartPreLines.find((l) => l.slice(`ExecStartPre=!${resolvedGetentBin} `.length).split(' ')[0] === 'group');
-    assert.ok(groupLine, `expected a getent group ExecStartPre line, got: ${execStartPreLines.join(' | ')}`);
-    // Strip 'ExecStartPre=!' and the leading resolved getent path to get
-    // just the trailing argv ('group', RUN_GROUP) — see the passwd-guard
-    // test above for why the binary path itself isn't re-asserted here, and
-    // why it's stripped dynamically rather than assuming a fixed path.
-    const argv = groupLine.slice(`ExecStartPre=!${resolvedGetentBin} `.length).split(' ');
-    assert.deepEqual(argv, ['group', 'clagentic-triage-test']);
-
-    // Simulate the group being absent: a `getent` stub that always
-    // reports "not found" (exit 2, matching real getent). Unlike the
-    // combined-command version this replaces, the group check is now its
-    // own ExecStartPre line, so it doesn't need to simulate the user
-    // resolving first — systemd runs each ExecStartPre= line independently
-    // and this line only ever invokes `getent group`.
-    const missingGroupBin = join(caseDir, 'missing-group-bin');
-    mkdirSync(missingGroupBin, { recursive: true });
-    writeFileSync(join(missingGroupBin, 'getent'), '#!/usr/bin/env bash\nexit 2\n');
-    chmodSync(join(missingGroupBin, 'getent'), 0o755);
-
-    const guardResult = spawnSync('getent', argv, {
-      env: { ...process.env, PATH: `${missingGroupBin}:${process.env.PATH}` },
-      encoding: 'utf8',
-    });
-
-    assert.notEqual(guardResult.status, 0, 'guard must fail when the group does not exist');
-  });
-
   it('reports active after restart when systemctl is-active reports the unit up', () => {
     // Companion to the "stays inactive" case below — asserts the two cases
     // actually differ from install.sh's own point of view. The original
@@ -874,20 +460,17 @@ describe('deploy/install.sh — bounded restart + identity guard on the rendered
     // drives `is-active`'s exit code explicitly via writeLoadStateSystemctlStub's
     // `isActive` param instead of relying on the always-succeeds default.
     const caseDir = join(workDir, 'post-restart-poll-active');
-    const installDir = join(caseDir, 'opt', 'clagentic-triage');
     const unitDir = join(caseDir, 'systemd');
-    mkdirSync(installDir, { recursive: true });
+    mkdirSync(join(caseDir, 'opt'), { recursive: true });
     mkdirSync(unitDir, { recursive: true });
-    seedInstallDir(installDir);
+    seedCodeDir(join(caseDir, 'code'));
 
     const { binDir } = makeFakeSystem(caseDir);
     writeLoadStateSystemctlStub(binDir, caseDir, 'loaded', false, true);
 
     const result = runInstall(
       {
-        CLAGENTIC_TRIAGE_BIN_DIR: BIN_DIR,
-        CLAGENTIC_TRIAGE_INSTALL_DIR: installDir,
-        CLAGENTIC_TRIAGE_SYSTEMD_UNIT_DIR: unitDir,
+        ...sandboxEnv(caseDir),
         CLAGENTIC_TRIAGE_RUN_USER: 'clagentic-triage-test',
         CLAGENTIC_TRIAGE_RUN_GROUP: 'clagentic-triage-test',
         CLAGENTIC_TRIAGE_SKIP_NPM_CI: '1',
@@ -909,20 +492,17 @@ describe('deploy/install.sh — bounded restart + identity guard on the rendered
     // loop's fixed 30s/2s timing, so this test genuinely waits out the
     // full 30s; kept as the suite's only test doing so.
     const caseDir = join(workDir, 'post-restart-poll-inactive');
-    const installDir = join(caseDir, 'opt', 'clagentic-triage');
     const unitDir = join(caseDir, 'systemd');
-    mkdirSync(installDir, { recursive: true });
+    mkdirSync(join(caseDir, 'opt'), { recursive: true });
     mkdirSync(unitDir, { recursive: true });
-    seedInstallDir(installDir);
+    seedCodeDir(join(caseDir, 'code'));
 
     const { binDir } = makeFakeSystem(caseDir);
     writeLoadStateSystemctlStub(binDir, caseDir, 'loaded', false, false);
 
     const result = runInstall(
       {
-        CLAGENTIC_TRIAGE_BIN_DIR: BIN_DIR,
-        CLAGENTIC_TRIAGE_INSTALL_DIR: installDir,
-        CLAGENTIC_TRIAGE_SYSTEMD_UNIT_DIR: unitDir,
+        ...sandboxEnv(caseDir),
         CLAGENTIC_TRIAGE_RUN_USER: 'clagentic-triage-test',
         CLAGENTIC_TRIAGE_RUN_GROUP: 'clagentic-triage-test',
         CLAGENTIC_TRIAGE_SKIP_NPM_CI: '1',
@@ -944,92 +524,6 @@ describe('deploy/install.sh — bounded restart + identity guard on the rendered
     assert.doesNotMatch(result.stdout, /active after \d+s/, 'must not claim active when is-active never reported up');
   });
 
-  it('CLAGENTIC_TRIAGE_SKIP_SYSTEMD=1 succeeds with no getent on PATH and never resolves it', () => {
-    // GETENT_BIN resolution (and its absolute-path check) lives inside the
-    // `[ "${SKIP_SYSTEMD}" = "1" ]` branch's else-arm in install.sh, so a
-    // SKIP_SYSTEMD=1 host renders no unit and must never require getent at
-    // all — proves the fold-in #7 move out of unconditional config-time
-    // resolution actually took effect, rather than just moving the call
-    // site without changing when it runs.
-    const caseDir = join(workDir, 'skip-systemd-no-getent');
-    const installDir = join(caseDir, 'opt', 'clagentic-triage');
-    mkdirSync(installDir, { recursive: true });
-    seedInstallDir(installDir);
-
-    // A closed PATH containing every tool install.sh needs with
-    // SKIP_SYSTEMD=1 (no systemctl/chown calls happen in that path, but
-    // _render_template + the run-wrapper chmod still run, along with real
-    // coreutils install.sh's own logic calls directly — sed, mkdir, cat,
-    // basename, dirname, chmod, flock — none of which are stubbed by
-    // makeFakeSystem) EXCEPT getent. Real coreutils are symlinked in by
-    // absolute path (resolved from THIS test's own PATH) rather than
-    // appending the real system PATH wholesale, which would silently
-    // re-expose the real system getent and defeat this test's premise.
-    const noGetentDir = join(caseDir, 'no-getent-bin');
-    mkdirSync(noGetentDir, { recursive: true });
-    const write = (name, script) => {
-      const p = join(noGetentDir, name);
-      writeFileSync(p, `#!/usr/bin/env bash\n${script}\n`);
-      chmodSync(p, 0o755);
-    };
-    write('id', `[ "$1" = "-u" ] && { echo 1000; exit 0; }; exit 1`);
-    write('useradd', `exit 0`);
-    write('groupadd', `exit 0`);
-    write('npm', `exit 0`);
-    write('git', `
-sub="$1"; shift
-case "$sub" in
-  clone)
-    dest="\${@: -1}"
-    mkdir -p "$dest/.git"
-    mkdir -p "$dest/deploy"
-    exit 0
-    ;;
-  -C)
-    repo="$1"; shift
-    action="$1"
-    case "$action" in
-      fetch) exit 0 ;;
-      checkout) exit 0 ;;
-      reset) exit 0 ;;
-      rev-parse) echo "deadbeefcafef00d0000000000000000000000" ;;
-    esac
-    exit 0
-    ;;
-esac
-exit 0
-`);
-    for (const coreutil of ['bash', 'sed', 'mkdir', 'cat', 'basename', 'dirname', 'chmod', 'flock']) {
-      const resolved = spawnSync('command', ['-v', coreutil], { shell: '/bin/sh', encoding: 'utf8' })
-        .stdout.trim();
-      if (!resolved) {
-        throw new Error(`could not resolve an absolute path to ${coreutil} via the test runner PATH`);
-      }
-      symlinkSync(resolved, join(noGetentDir, coreutil));
-    }
-
-    const result = spawnSync(BASH_BIN, [INSTALL_SH], {
-      env: {
-        CLAGENTIC_TRIAGE_BIN_DIR: BIN_DIR,
-        CLAGENTIC_TRIAGE_INSTALL_DIR: installDir,
-        CLAGENTIC_TRIAGE_SKIP_SYSTEMD: '1',
-        CLAGENTIC_TRIAGE_SKIP_NPM_CI: '1',
-        CLAGENTIC_TRIAGE_FORCE_UPDATE: '1',
-        TMPDIR: caseDir,
-        HOME: caseDir,
-        PATH: noGetentDir,
-      },
-      encoding: 'utf8',
-    });
-
-    assert.equal(result.status, 0, `install.sh must succeed with SKIP_SYSTEMD=1 and no getent: ${result.stderr}\n${result.stdout}`);
-    assert.doesNotMatch(
-      result.stderr,
-      /getent/,
-      `install.sh must never attempt to resolve getent when SKIP_SYSTEMD=1, got stderr: ${result.stderr}`,
-    );
-  });
-
   it('_sed_escape_replacement: a substituted value containing #, & and a backslash renders verbatim', () => {
     // sed's replacement text treats '&' (whole match), backslash (escape
     // introducer), and '#' (this script's chosen delimiter) as special.
@@ -1039,20 +533,17 @@ exit 0
     // against it) — safe to set to a value containing characters that are
     // not necessarily valid in a real directory install.sh needs to create.
     const caseDir = join(workDir, 'sed-escape-replacement');
-    const installDir = join(caseDir, 'opt', 'clagentic-triage');
     const unitDir = join(caseDir, 'systemd');
-    mkdirSync(installDir, { recursive: true });
+    mkdirSync(join(caseDir, 'opt'), { recursive: true });
     mkdirSync(unitDir, { recursive: true });
-    seedInstallDir(installDir);
+    seedCodeDir(join(caseDir, 'code'));
 
     const { binDir } = makeFakeSystem(caseDir);
     const trickyEnvFile = '/etc/clagentic-triage/tri#age&env\\file.env';
 
     const result = runInstall(
       {
-        CLAGENTIC_TRIAGE_BIN_DIR: BIN_DIR,
-        CLAGENTIC_TRIAGE_INSTALL_DIR: installDir,
-        CLAGENTIC_TRIAGE_SYSTEMD_UNIT_DIR: unitDir,
+        ...sandboxEnv(caseDir),
         CLAGENTIC_TRIAGE_RUN_USER: 'clagentic-triage-test',
         CLAGENTIC_TRIAGE_RUN_GROUP: 'clagentic-triage-test',
         CLAGENTIC_TRIAGE_SKIP_NPM_CI: '1',

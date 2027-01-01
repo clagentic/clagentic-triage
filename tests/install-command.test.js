@@ -16,6 +16,8 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
+import { sandboxEnv } from './fixtures/install-bin-dir.js';
+
 const DEPLOY = join(dirname(fileURLToPath(import.meta.url)), '..', 'deploy');
 const COMMAND = 'clagentic-triage';
 // Only root goes on to ask `id`, and a missing command or user reads as empty.
@@ -58,19 +60,20 @@ describe('deploy/install.sh — the command on the path', { skip }, () => {
     const paths = {
       root,
       installDir: join(root, 'install dir'),
+      codeDir: join(root, 'code dir'),
       binDir: join(root, 'bin'),
       stubs: join(root, 'stubs'),
       envFile: join(root, 'triage.env'),
       standIn: join(root, 'stand-in'),
     };
-    for (const dir of [root, paths.installDir, join(paths.installDir, '.git'), join(paths.installDir, 'deploy'),
+    for (const dir of [root, paths.installDir, paths.codeDir, join(paths.codeDir, '.git'), join(paths.codeDir, 'deploy'),
       join(paths.installDir, 'out'), paths.binDir, paths.stubs, join(root, 'units')]) {
       mkdirSync(dir, { recursive: true });
       chmodSync(dir, 0o755);
     }
     chmodSync(join(paths.installDir, 'out'), 0o777);
     for (const file of ['clagentic-triage-command.template', 'clagentic-triage-run.template', 'clagentic-triage.service.template']) {
-      copyFileSync(join(DEPLOY, file), join(paths.installDir, 'deploy', file));
+      copyFileSync(join(DEPLOY, file), join(paths.codeDir, 'deploy', file));
     }
     for (const stub of ['git', 'systemctl', 'chown', 'flock']) {
       write(join(paths.stubs, stub), '#!/bin/sh\nexit 0\n');
@@ -81,9 +84,11 @@ describe('deploy/install.sh — the command on the path', { skip }, () => {
       const result = spawnSync('bash', [join(DEPLOY, 'install.sh')], {
         encoding: 'utf8',
         env: {
+          ...sandboxEnv(root),
           PATH: `${paths.stubs}:${process.env.PATH}`,
           HOME: root,
           TMPDIR: root,
+          CLAGENTIC_TRIAGE_CODE_DIR: paths.codeDir,
           CLAGENTIC_TRIAGE_INSTALL_DIR: paths.installDir,
           CLAGENTIC_TRIAGE_BIN_DIR: paths.binDir,
           CLAGENTIC_TRIAGE_SYSTEMD_UNIT_DIR: join(root, 'units'),
@@ -129,7 +134,7 @@ describe('deploy/install.sh — the command on the path', { skip }, () => {
     assert.equal(lines[4], `ENV_FILE=${paths.envFile}`);
     assert.deepEqual(
       lines.filter((l) => l.startsWith('arg=')),
-      ['src/cli.js', ...given.map((a) => (a === '-an answer.md' ? '-' : a))].map((a) => `arg=<${a}>`),
+      [`${paths.codeDir}/src/cli.js`, ...given.map((a) => (a === '-an answer.md' ? '-' : a))].map((a) => `arg=<${a}>`),
     );
     assert.ok(lines.includes('stdin=only root reads this'), result.stdout);
     assert.equal(statSync(join(paths.installDir, 'out', 'written')).uid, SERVICE.uid);

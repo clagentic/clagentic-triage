@@ -69,7 +69,8 @@ merge:
   #     on_failure: fail
 
   # post_merge_steps: wired live (lr-882af5). deploy/.env.example's defaults
-  # (CLAGENTIC_TRIAGE_INSTALL_DIR=/opt/clagentic-triage, SERVICE_NAME/RUN_USER/
+  # (CLAGENTIC_TRIAGE_CODE_DIR=/usr/local/lib/clagentic-triage for the program,
+  # CLAGENTIC_TRIAGE_INSTALL_DIR=/opt/clagentic-triage for the data, SERVICE_NAME/RUN_USER/
   # RUN_GROUP=clagentic-triage, GIT_REMOTE=github.com/clagentic/clagentic-triage,
   # GIT_REF=main) already exactly match this repo's real single deployment
   # target -- no further deployment-value elicitation was needed, so the

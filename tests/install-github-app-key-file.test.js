@@ -19,7 +19,7 @@ import { mkdtempSync, mkdirSync, writeFileSync, chmodSync, rmSync, readFileSync,
 import { tmpdir } from 'node:os';
 import { spawnSync } from 'node:child_process';
 
-import { BIN_DIR } from './fixtures/install-bin-dir.js';
+import { sandboxEnv } from './fixtures/install-bin-dir.js';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const INSTALL_SH = join(__dirname, '..', 'deploy', 'install.sh');
@@ -36,7 +36,7 @@ function makeFakeSystem(dir) {
 
   // Run identity always pre-exists in these tests — this suite is about
   // template rendering, not user provisioning (lr-7de17d covers that).
-  write('id', `[ "$1" = "-u" ] && { echo 1000; exit 0; }; exit 1`);
+  write('id', `[ "$1" = "-u" ] && { echo 64999; exit 0; }; exit 1`);
   write('getent', `exit 0`);
   write('useradd', `exit 0`);
   write('groupadd', `exit 0`);
@@ -71,17 +71,17 @@ exit 0
   return { binDir };
 }
 
-function seedInstallDir(installDir) {
-  mkdirSync(join(installDir, '.git'), { recursive: true });
-  mkdirSync(join(installDir, 'deploy'), { recursive: true });
+function seedCodeDir(codeDir) {
+  mkdirSync(join(codeDir, '.git'), { recursive: true });
+  mkdirSync(join(codeDir, 'deploy'), { recursive: true });
   writeFileSync(
-    join(installDir, 'deploy', 'clagentic-triage-run.template'),
+    join(codeDir, 'deploy', 'clagentic-triage-run.template'),
     'cd "@@INSTALL_DIR@@"\nexec "@@NODE_BIN@@" src/cli.js watch\n',
   );
   // Mirrors the real template's shape: the placeholder line sits between
   // WorkingDirectory and ExecStart.
   writeFileSync(
-    join(installDir, 'deploy', 'clagentic-triage.service.template'),
+    join(codeDir, 'deploy', 'clagentic-triage.service.template'),
     [
       '[Service]',
       'User=@@RUN_USER@@',
@@ -117,20 +117,17 @@ describe('deploy/install.sh — GitHub App private-key-file rendering (lr-4f59b5
 
   it('renders an Environment= line for the key file when CLAGENTIC_TRIAGE_GITHUB_APP_PRIVATE_KEY_FILE is set', () => {
     const caseDir = join(workDir, 'with-key-file');
-    const installDir = join(caseDir, 'opt', 'clagentic-triage');
     const unitDir = join(caseDir, 'systemd');
-    mkdirSync(installDir, { recursive: true });
+    mkdirSync(join(caseDir, 'opt'), { recursive: true });
     mkdirSync(unitDir, { recursive: true });
-    seedInstallDir(installDir);
+    seedCodeDir(join(caseDir, 'code'));
 
     const { binDir } = makeFakeSystem(caseDir);
     const keyFilePath = '/etc/clagentic-triage/app-key.pem';
 
     const result = runInstall(
       {
-        CLAGENTIC_TRIAGE_BIN_DIR: BIN_DIR,
-        CLAGENTIC_TRIAGE_INSTALL_DIR: installDir,
-        CLAGENTIC_TRIAGE_SYSTEMD_UNIT_DIR: unitDir,
+        ...sandboxEnv(caseDir),
         CLAGENTIC_TRIAGE_RUN_USER: 'clagentic-triage-test',
         CLAGENTIC_TRIAGE_RUN_GROUP: 'clagentic-triage-test',
         CLAGENTIC_TRIAGE_GITHUB_APP_PRIVATE_KEY_FILE: keyFilePath,
@@ -159,19 +156,16 @@ describe('deploy/install.sh — GitHub App private-key-file rendering (lr-4f59b5
 
   it('drops the placeholder line entirely (no dangling Environment= or blank line) when the var is unset', () => {
     const caseDir = join(workDir, 'without-key-file');
-    const installDir = join(caseDir, 'opt', 'clagentic-triage');
     const unitDir = join(caseDir, 'systemd');
-    mkdirSync(installDir, { recursive: true });
+    mkdirSync(join(caseDir, 'opt'), { recursive: true });
     mkdirSync(unitDir, { recursive: true });
-    seedInstallDir(installDir);
+    seedCodeDir(join(caseDir, 'code'));
 
     const { binDir } = makeFakeSystem(caseDir);
 
     const result = runInstall(
       {
-        CLAGENTIC_TRIAGE_BIN_DIR: BIN_DIR,
-        CLAGENTIC_TRIAGE_INSTALL_DIR: installDir,
-        CLAGENTIC_TRIAGE_SYSTEMD_UNIT_DIR: unitDir,
+        ...sandboxEnv(caseDir),
         CLAGENTIC_TRIAGE_RUN_USER: 'clagentic-triage-test',
         CLAGENTIC_TRIAGE_RUN_GROUP: 'clagentic-triage-test',
         CLAGENTIC_TRIAGE_SKIP_NPM_CI: '1',

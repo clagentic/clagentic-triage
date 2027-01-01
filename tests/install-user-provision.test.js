@@ -6,7 +6,7 @@
  * RUN_USER has never been created (see docs/DEPLOY.md history + the
  * lr-7de17d task description for the verified live failure). These tests
  * exercise deploy/install.sh's `_provision_run_identity` behaviour end to
- * end by running the real script against a temp INSTALL_DIR with stub
+ * end by running the real script against temporary folders with stub
  * `useradd`/`groupadd`/`id`/`getent`/`chown`/`systemctl`/`git`/`npm`
  * binaries on PATH — no real root privileges or system mutation involved.
  *
@@ -21,7 +21,7 @@ import { mkdtempSync, mkdirSync, writeFileSync, chmodSync, rmSync, readFileSync,
 import { tmpdir } from 'node:os';
 import { spawnSync } from 'node:child_process';
 
-import { BIN_DIR } from './fixtures/install-bin-dir.js';
+import { sandboxEnv } from './fixtures/install-bin-dir.js';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const INSTALL_SH = join(__dirname, '..', 'deploy', 'install.sh');
@@ -48,7 +48,7 @@ function makeFakeSystem(dir) {
 if [ "$1" = "-u" ]; then
   user="$2"
   if python3 -c "import json,sys; sys.exit(0 if sys.argv[1] in json.load(open('${stateFile}'))['users'] else 1)" "$user"; then
-    echo 1000
+    echo 64999
     exit 0
   else
     exit 1
@@ -142,15 +142,15 @@ exit 0
   return { binDir, stateFile };
 }
 
-function seedInstallDir(installDir) {
-  mkdirSync(join(installDir, '.git'), { recursive: true });
-  mkdirSync(join(installDir, 'deploy'), { recursive: true });
+function seedCodeDir(codeDir) {
+  mkdirSync(join(codeDir, '.git'), { recursive: true });
+  mkdirSync(join(codeDir, 'deploy'), { recursive: true });
   writeFileSync(
-    join(installDir, 'deploy', 'clagentic-triage-run.template'),
+    join(codeDir, 'deploy', 'clagentic-triage-run.template'),
     'cd "@@INSTALL_DIR@@"\nexec "@@NODE_BIN@@" src/cli.js watch\n',
   );
   writeFileSync(
-    join(installDir, 'deploy', 'clagentic-triage.service.template'),
+    join(codeDir, 'deploy', 'clagentic-triage.service.template'),
     '[Service]\nUser=@@RUN_USER@@\nGroup=@@RUN_GROUP@@\nWorkingDirectory=@@INSTALL_DIR@@\n',
   );
 }
@@ -181,15 +181,13 @@ describe('deploy/install.sh — run-identity provisioning (lr-7de17d)', () => {
     const unitDir = join(caseDir, 'systemd');
     mkdirSync(installDir, { recursive: true });
     mkdirSync(unitDir, { recursive: true });
-    seedInstallDir(installDir);
+    seedCodeDir(join(caseDir, 'code'));
 
     const { binDir, stateFile } = makeFakeSystem(caseDir);
 
     const result = runInstall(
       {
-        CLAGENTIC_TRIAGE_BIN_DIR: BIN_DIR,
-        CLAGENTIC_TRIAGE_INSTALL_DIR: installDir,
-        CLAGENTIC_TRIAGE_SYSTEMD_UNIT_DIR: unitDir,
+        ...sandboxEnv(caseDir),
         CLAGENTIC_TRIAGE_RUN_USER: 'clagentic-triage-test',
         CLAGENTIC_TRIAGE_RUN_GROUP: 'clagentic-triage-test',
         CLAGENTIC_TRIAGE_SKIP_NPM_CI: '1',
@@ -211,22 +209,16 @@ describe('deploy/install.sh — run-identity provisioning (lr-7de17d)', () => {
     assert.match(unitContents, /User=clagentic-triage-test/);
     assert.match(unitContents, /Group=clagentic-triage-test/);
 
-    // Ownership of INSTALL_DIR must be handed to the service identity so
-    // the unit's WorkingDirectory is usable by RUN_USER at runtime.
-    const chownCalls = state.chowned.map((args) => args.join(' '));
-    assert.ok(
-      chownCalls.some((c) => c.startsWith('clagentic-triage-test:clagentic-triage-test') && c.includes(installDir)),
-      `expected a chown of ${installDir} to the service identity, got: ${JSON.stringify(chownCalls)}`,
-    );
+    // The data folder itself is handed to the service identity, and nothing
+    // else changes its owner.
+    assert.deepEqual(state.chowned, [['clagentic-triage-test:clagentic-triage-test', installDir]]);
   });
 
   it('is idempotent: does not fail or re-invoke useradd/groupadd when the account already exists', () => {
     const caseDir = join(workDir, 'idempotent');
-    const installDir = join(caseDir, 'opt', 'clagentic-triage');
     const unitDir = join(caseDir, 'systemd');
-    mkdirSync(installDir, { recursive: true });
     mkdirSync(unitDir, { recursive: true });
-    seedInstallDir(installDir);
+    seedCodeDir(join(caseDir, 'code'));
 
     const { binDir, stateFile } = makeFakeSystem(caseDir);
     // Pre-seed the account as already existing.
@@ -234,9 +226,7 @@ describe('deploy/install.sh — run-identity provisioning (lr-7de17d)', () => {
 
     const result = runInstall(
       {
-        CLAGENTIC_TRIAGE_BIN_DIR: BIN_DIR,
-        CLAGENTIC_TRIAGE_INSTALL_DIR: installDir,
-        CLAGENTIC_TRIAGE_SYSTEMD_UNIT_DIR: unitDir,
+        ...sandboxEnv(caseDir),
         CLAGENTIC_TRIAGE_RUN_USER: 'clagentic-triage-test',
         CLAGENTIC_TRIAGE_RUN_GROUP: 'clagentic-triage-test',
         CLAGENTIC_TRIAGE_SKIP_NPM_CI: '1',
@@ -257,11 +247,9 @@ describe('deploy/install.sh — run-identity provisioning (lr-7de17d)', () => {
 
   it('fails loudly with an actionable message when creation is not permitted (useradd unavailable) instead of rendering an unstartable unit', () => {
     const caseDir = join(workDir, 'no-useradd');
-    const installDir = join(caseDir, 'opt', 'clagentic-triage');
     const unitDir = join(caseDir, 'systemd');
-    mkdirSync(installDir, { recursive: true });
     mkdirSync(unitDir, { recursive: true });
-    seedInstallDir(installDir);
+    seedCodeDir(join(caseDir, 'code'));
 
     const { binDir } = makeFakeSystem(caseDir);
     // Remove the useradd stub to simulate "creation isn't permitted /
@@ -270,9 +258,7 @@ describe('deploy/install.sh — run-identity provisioning (lr-7de17d)', () => {
 
     const result = runInstall(
       {
-        CLAGENTIC_TRIAGE_BIN_DIR: BIN_DIR,
-        CLAGENTIC_TRIAGE_INSTALL_DIR: installDir,
-        CLAGENTIC_TRIAGE_SYSTEMD_UNIT_DIR: unitDir,
+        ...sandboxEnv(caseDir),
         CLAGENTIC_TRIAGE_RUN_USER: 'clagentic-triage-test',
         CLAGENTIC_TRIAGE_RUN_GROUP: 'clagentic-triage-test',
         CLAGENTIC_TRIAGE_SKIP_NPM_CI: '1',
@@ -292,11 +278,9 @@ describe('deploy/install.sh — run-identity provisioning (lr-7de17d)', () => {
 
   it('CLAGENTIC_TRIAGE_SKIP_USER_PROVISION=1 with a pre-existing user succeeds and renders the unit, without creating anything', () => {
     const caseDir = join(workDir, 'skip-provision-present');
-    const installDir = join(caseDir, 'opt', 'clagentic-triage');
     const unitDir = join(caseDir, 'systemd');
-    mkdirSync(installDir, { recursive: true });
     mkdirSync(unitDir, { recursive: true });
-    seedInstallDir(installDir);
+    seedCodeDir(join(caseDir, 'code'));
 
     const { binDir, stateFile } = makeFakeSystem(caseDir);
     // Pre-seed the account as already existing — SKIP_USER_PROVISION=1's
@@ -311,9 +295,7 @@ describe('deploy/install.sh — run-identity provisioning (lr-7de17d)', () => {
 
     const result = runInstall(
       {
-        CLAGENTIC_TRIAGE_BIN_DIR: BIN_DIR,
-        CLAGENTIC_TRIAGE_INSTALL_DIR: installDir,
-        CLAGENTIC_TRIAGE_SYSTEMD_UNIT_DIR: unitDir,
+        ...sandboxEnv(caseDir),
         CLAGENTIC_TRIAGE_RUN_USER: 'clagentic-triage-test',
         CLAGENTIC_TRIAGE_RUN_GROUP: 'clagentic-triage-test',
         CLAGENTIC_TRIAGE_SKIP_NPM_CI: '1',
@@ -339,19 +321,15 @@ describe('deploy/install.sh — run-identity provisioning (lr-7de17d)', () => {
 
   it('CLAGENTIC_TRIAGE_SKIP_USER_PROVISION=1 with a missing user fails preflight with an actionable message', () => {
     const caseDir = join(workDir, 'skip-provision-missing');
-    const installDir = join(caseDir, 'opt', 'clagentic-triage');
     const unitDir = join(caseDir, 'systemd');
-    mkdirSync(installDir, { recursive: true });
     mkdirSync(unitDir, { recursive: true });
-    seedInstallDir(installDir);
+    seedCodeDir(join(caseDir, 'code'));
 
     const { binDir } = makeFakeSystem(caseDir);
 
     const result = runInstall(
       {
-        CLAGENTIC_TRIAGE_BIN_DIR: BIN_DIR,
-        CLAGENTIC_TRIAGE_INSTALL_DIR: installDir,
-        CLAGENTIC_TRIAGE_SYSTEMD_UNIT_DIR: unitDir,
+        ...sandboxEnv(caseDir),
         CLAGENTIC_TRIAGE_RUN_USER: 'clagentic-triage-test',
         CLAGENTIC_TRIAGE_RUN_GROUP: 'clagentic-triage-test',
         CLAGENTIC_TRIAGE_SKIP_NPM_CI: '1',
