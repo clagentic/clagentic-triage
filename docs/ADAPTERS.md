@@ -90,7 +90,16 @@ calls this method once per repo since the REST PR-list endpoint does not include
 
 Poll-path equivalent of the `pull_request` webhook's merged signal: lists closed PRs with a
 non-null `merged_at`, normalized the same way as the webhook path (`type: 'pr'`,
-`metadata.merged: true`, `metadata.default_branch` populated).
+`metadata.merged: true`, `metadata.merged_at`, `metadata.default_branch` populated). With
+`since`, only PRs merged at or after it are returned and the listing is complete back to it,
+however many pull requests were closed in between. Throws when the default branch cannot be
+read.
+
+**`list_lifecycle_events(config, since) -> { mergedPrs, releases, openPrs }`**
+
+The sweep's listing across every watched repo. `since` is a timestamp or a function
+`(repo) => timestamp`, and bounds the merged PRs only: releases and open PRs are listed up
+to the 500-item cap, and `src/lifecycle.js` decides from its record which of them it has already done.
 
 **`list_releases(config, repo) -> Event[]`**
 

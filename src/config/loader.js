@@ -117,6 +117,9 @@ function defaults() {
     allow_auto_pr_approval: false,  // RT-002: explicit opt-in required before approve class works
     allow_overprivileged_token: false,  // explicit acknowledgement that a broad-scope PAT is intentional
     pending_queue: '.triage/pending.jsonl',
+    // What the lifecycle sweep has already done (src/lifecycle_state.js). null or
+    // '' keeps that record in memory only.
+    lifecycle_state: '.triage/lifecycle-state.json',
     // Cross-process queue write lock (see src/queue.js): how long a writer waits
     // before throwing lock_timeout, and the age after which a lock is stale.
     queue_lock_timeout_ms: 10000,

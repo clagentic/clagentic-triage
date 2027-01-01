@@ -1133,3 +1133,34 @@ record is complete) or the CLI resolution.
 **What this does NOT change:** `needs-triage` on first queue, backfilling `accepted` onto issues
 dispatched before this change (`src/backfill.js` still never touches `status/*`), and what
 `dispatch()` or any dispatcher does.
+
+---
+
+## DD-019: The lifecycle sweep records what it has done, and runs one cycle at a time
+
+**Decision:** `src/lifecycle_state.js` keeps, per repo, `since`, `done` and `retry` in the
+`lifecycle_state` file. A merged PR is routed once; a release once per set of issues its notes
+close. The first run for a repo looks back 24 hours. `watch` schedules the next cycle when the
+one before has ended. One GitHub App installation token is reused until 5 minutes before it
+expires, and dropped on a 401.
+
+**Rationale:**
+- Every merged PR was asked about in every cycle, one GraphQL point and one token exchange
+  each, which used up the installation's hourly budget on work already done. Applying a
+  transition again is harmless to the labels, but not free.
+- The pulls list has no `since` parameter, so the adapter stops paging at the first PR last
+  updated before `since`. A PR cannot have been merged after its last update.
+- `since` trails the newest finished merge by 24 hours, to cover list lag, and never passes an
+  unfinished PR. So a long stop loses nothing.
+- A 24-hour first run leaves an installation's history alone: upgrading or installing must not
+  label or comment on old issues.
+- A timer that did not wait let slow cycles overlap and spend the budget several times over.
+
+**Trade-offs:** a closing link added to a merged PR by hand more than a day later is no longer
+picked up by the poll (GitHub closes issues at the merge, and webhooks are not affected). A fresh
+install does not label the issues of its earlier merge history. A permanently failing merged PR
+holds `since` where it is, and stays in the log until it is fixed.
+
+**What this does NOT change:** which label a merge or a release sets, the in-memory skip of
+unchanged open PRs, and the webhook and status-hook paths.
+
