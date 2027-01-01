@@ -127,6 +127,34 @@ attempts instead of a verdict. The poll assesses it again with a growing wait, a
 it is left for you only when the attempts are used up. See
 [Failed model calls](docs/ARCHITECTURE.md#failed-model-calls).
 
+See what waits, for a person or a program:
+
+```
+clagentic-triage review --older-than 1h
+clagentic-triage review --json --older-than 1h
+```
+
+`--older-than` takes a whole number with `m`, `h` or `d` and keeps the entries that
+have waited at least that long. `--json` prints one JSON object with the entries,
+oldest first, each with its reason, its age and whether the issue is still open
+(`null` when that could not be read).
+
+Answer an issue with a text you wrote:
+
+```
+clagentic-triage reply <owner/repo> <number> --body-file <file> --dry-run
+clagentic-triage reply <owner/repo> <number> --body-file <file>
+```
+
+`reply` posts the file's text unchanged as triage's identity, on an issue of a watched
+repository, and takes the issue's waiting entries off the list. `--body-file -` reads
+standard input. A text already posted is not posted again, so a run that failed
+after posting is completed by running it again. It changes no label and closes
+nothing. The poll leaves an answered issue alone until a person writes on it again.
+
+On a host installed with `deploy/install.sh`, `clagentic-triage` is on the path and
+runs as the service's user; see [docs/DEPLOY.md](docs/DEPLOY.md#the-command-on-the-path).
+
 Approve, override, or reject a queued verdict:
 
 ```
@@ -135,9 +163,11 @@ clagentic-triage override <id> --action <class>
 clagentic-triage reject <id>
 ```
 
-`override` approves the item but substitutes a different action class
+`override` records a different action class
 (`respond`, `request_changes`, `close`, `dispatch`, `escalate`, `approve`)
-in place of the one the LLM suggested. Not every class is valid for every
+in place of the one the LLM suggested. Only `dispatch` is carried out: nothing is
+posted, closed or approved for the others, and `reply` is the way to answer.
+Not every class is valid for every
 event type — `approve` and `request_changes` are PR-only. See
 [docs/ACTION_CLASSES.md](docs/ACTION_CLASSES.md) for the full matrix.
 

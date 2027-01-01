@@ -38,6 +38,7 @@ export function is_repo_in_watch_scope(config, repo) { }               // return
 export async function get_release_issues(config, release) { }          // returns { previous_tag, issues }
 export async function get_release_by_tag(config, repo, tag) { }        // returns release Event|null
 export async function is_own_comment(config, comment) { }              // returns boolean
+export async function get_item(config, event) { }                      // returns Event|null
 export function get_pr_closing_issues(config, event) { }               // returns { closingIssues, crossRepoRefs }
 
 // --- Webhook interface (required for inbound webhook server) ---
@@ -144,7 +145,13 @@ read throws; a rate limit throws with code `rate_limited`.
 
 The published release of a tag, as `list_releases` normalizes it.
 
-**`is_own_comment(config, comment) -> boolean`** (required for release notices)
+**`get_item(config, event) -> Event|null`** (required for `reply`)
+
+The issue or pull request `event.repo`/`event.number` as a normalized Event, with
+`metadata.state` `open`/`closed`; `null` when there is none or it has moved to another
+repository. Other failures throw, a rate limit with code `rate_limited`.
+
+**`is_own_comment(config, comment) -> boolean`** (required for release notices and `reply`)
 
 Whether a comment from `list_comments` was written by the identity the adapter posts
 with. The release notice counts its marker only in such a comment. With an adapter

@@ -19,6 +19,8 @@ import { mkdtempSync, mkdirSync, writeFileSync, chmodSync, rmSync, readFileSync,
 import { tmpdir } from 'node:os';
 import { spawnSync } from 'node:child_process';
 
+import { BIN_DIR } from './fixtures/install-bin-dir.js';
+
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const INSTALL_SH = join(__dirname, '..', 'deploy', 'install.sh');
 
@@ -126,6 +128,7 @@ describe('deploy/install.sh — GitHub App private-key-file rendering (lr-4f59b5
 
     const result = runInstall(
       {
+        CLAGENTIC_TRIAGE_BIN_DIR: BIN_DIR,
         CLAGENTIC_TRIAGE_INSTALL_DIR: installDir,
         CLAGENTIC_TRIAGE_SYSTEMD_UNIT_DIR: unitDir,
         CLAGENTIC_TRIAGE_RUN_USER: 'clagentic-triage-test',
@@ -166,6 +169,7 @@ describe('deploy/install.sh — GitHub App private-key-file rendering (lr-4f59b5
 
     const result = runInstall(
       {
+        CLAGENTIC_TRIAGE_BIN_DIR: BIN_DIR,
         CLAGENTIC_TRIAGE_INSTALL_DIR: installDir,
         CLAGENTIC_TRIAGE_SYSTEMD_UNIT_DIR: unitDir,
         CLAGENTIC_TRIAGE_RUN_USER: 'clagentic-triage-test',

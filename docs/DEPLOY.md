@@ -17,6 +17,7 @@ command — `deploy/install.sh` is both.
 | `deploy/install.sh` | The installer/updater. Idempotent — safe to run on every deploy. |
 | `deploy/clagentic-triage.service.template` | systemd unit **template**. Rendered at install time with host-specific values substituted from env config — never commit a rendered copy. |
 | `deploy/clagentic-triage-run.template` | Run-wrapper **template** invoked by the unit's `ExecStart`. Also rendered at install time. |
+| `deploy/clagentic-triage-command.template` | The `clagentic-triage` command on the path, rendered into `CLAGENTIC_TRIAGE_BIN_DIR`. |
 | `deploy/.env.example` | Every installer knob, documented, with generic defaults. Copy to `deploy/.env` (or export the vars) and customize per host. |
 
 Everything under `deploy/` is generic — no hostnames, install paths, tokens,
@@ -131,7 +132,38 @@ Set `CLAGENTIC_TRIAGE_FORCE_UPDATE=1` to bypass the gate and force a
 reinstall/restart regardless of state (e.g. to pick up an env file change
 that doesn't move HEAD).
 
+## The command on the path
+
+The installer renders `clagentic-triage` into `CLAGENTIC_TRIAGE_BIN_DIR` (default
+`/usr/local/bin`). It changes to the install directory and runs the installed CLI as
+`CLAGENTIC_TRIAGE_RUN_USER`, with that user's home and an otherwise clean environment:
+`PATH`, `LANG`, `CLAGENTIC_TRIAGE_ENV_FILE` when that file exists, and
+`CLAGENTIC_TRIAGE_GITHUB_APP_PRIVATE_KEY_FILE` when the installer had one. The caller's
+environment and config do not reach it, and every file it writes belongs to the
+service's user.
+
+```
+clagentic-triage review --json --older-than 1h
+clagentic-triage reply <owner/repo> <number> --body-file answer.md --dry-run
+```
+
+- Root and the service's user can run it; anyone else gets one line and exit 1. The
+  installer grants nobody that right.
+- The file of `--body-file` is opened with the caller's rights, from the caller's
+  directory, before the user is changed, and handed on as standard input. Other file
+  arguments (`--config`, `--env-file`) are read by the service's user, relative to the
+  install directory.
+- The file belongs to the installing user and is replaced on each install. A file there
+  that is not this command is left alone, with a line in the log.
+- No command is installed with `CLAGENTIC_TRIAGE_SKIP_SYSTEMD=1`.
+- The installer that installs it is the one you run: run the copy in the checkout being
+  installed. A run that skips because the installed revision is current installs nothing;
+  `CLAGENTIC_TRIAGE_FORCE_UPDATE=1` reinstalls.
+
 ## Manual CLI operations
+
+Where the command on the path is installed, use it. The rest of this section is for
+hosts without it.
 
 The service gets its environment from the unit's `EnvironmentFile=`. A
 one-off `clagentic-triage review`, `approve`, `override` or `reject` run from a

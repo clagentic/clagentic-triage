@@ -45,6 +45,8 @@ import {
 import { tmpdir } from 'node:os';
 import { spawnSync, execSync } from 'node:child_process';
 
+import { BIN_DIR } from './fixtures/install-bin-dir.js';
+
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const INSTALL_SH = join(__dirname, '..', 'deploy', 'install.sh');
 
@@ -166,6 +168,7 @@ describe('deploy/install.sh — cross-owner git sync (lr-d2644c)', { skip: !CAN_
 
     const result = runInstall(
       {
+        CLAGENTIC_TRIAGE_BIN_DIR: BIN_DIR,
         CLAGENTIC_TRIAGE_INSTALL_DIR: installDir,
         CLAGENTIC_TRIAGE_GIT_REMOTE: upstreamRepo,
         CLAGENTIC_TRIAGE_GIT_REF: 'main',
@@ -220,6 +223,7 @@ describe('deploy/install.sh — cross-owner git sync (lr-d2644c)', { skip: !CAN_
 
     const nonGitBin = makeFakeNonGitSystem(caseDir);
     const env = {
+      CLAGENTIC_TRIAGE_BIN_DIR: BIN_DIR,
       CLAGENTIC_TRIAGE_INSTALL_DIR: installDir,
       CLAGENTIC_TRIAGE_GIT_REMOTE: upstreamRepo,
       CLAGENTIC_TRIAGE_GIT_REF: 'main',

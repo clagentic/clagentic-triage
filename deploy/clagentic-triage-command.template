@@ -1,0 +1,67 @@
+#!/bin/bash -p
+# clagentic-triage:command
+#
+# `clagentic-triage` on the path. TEMPLATE, rendered by deploy/install.sh, which
+# replaces the rendered file on each install; the line above marks it as ours.
+#
+# Runs the installed CLI as the service's user with its settings, so nobody needs
+# to open a key or the env file and every file written belongs to that user. Only
+# root and that user can run it. Nothing from the install directory runs before
+# the user is changed.
+
+set -euo pipefail
+
+PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+export PATH
+
+INSTALL_DIR=@@INSTALL_DIR@@
+RUN_USER=@@RUN_USER@@
+RUN_GROUP=@@RUN_GROUP@@
+NODE_BIN=@@NODE_BIN@@
+ENV_FILE=@@ENV_FILE@@
+KEY_FILE=@@GITHUB_APP_PRIVATE_KEY_FILE@@
+
+run_uid="$(id -u "${RUN_USER}")"
+if [ "${EUID}" != 0 ] && [ "${EUID}" != "${run_uid}" ]; then
+    echo "clagentic-triage: only root or the user ${RUN_USER} can run this" >&2
+    exit 1
+fi
+
+# The service's user often cannot read the caller's file, so the file named by
+# --body-file is opened here, with the caller's rights and from the caller's
+# directory, and handed on as standard input. As in the CLI the last one counts.
+args=("$@")
+body=-1
+for ((i = 0; i < ${#args[@]}; i++)); do
+    [ "${args[i]}" = "--body-file" ] || continue
+    body=-1
+    if ((i + 1 < ${#args[@]})) && [[ "${args[i + 1]}" != --* ]]; then
+        body=$((i + 1))
+    fi
+done
+if ((body >= 0)) && [ "${args[body]}" != "-" ]; then
+    file="${args[body]}"
+    if [ ! -e "${file}" ] || [ -d "${file}" ] || [ ! -r "${file}" ]; then
+        echo "clagentic-triage: cannot read the body file ${file}" >&2
+        exit 1
+    fi
+    exec < "${file}"
+    args[body]="-"
+fi
+
+home="$(getent passwd "${RUN_USER}" | cut -d: -f6)"
+settings=("PATH=${PATH}" "LANG=C.UTF-8" "HOME=${home}")
+if [ -f "${ENV_FILE}" ]; then
+    settings+=("CLAGENTIC_TRIAGE_ENV_FILE=${ENV_FILE}")
+fi
+if [ -n "${KEY_FILE}" ]; then
+    settings+=("CLAGENTIC_TRIAGE_GITHUB_APP_PRIVATE_KEY_FILE=${KEY_FILE}")
+fi
+
+change_user=()
+if [ "${EUID}" != "${run_uid}" ]; then
+    change_user=(setpriv "--reuid=${RUN_USER}" "--regid=${RUN_GROUP}" --init-groups --)
+fi
+
+cd "${INSTALL_DIR}"
+exec "${change_user[@]}" env -i "${settings[@]}" "${NODE_BIN}" src/cli.js "${args[@]}"

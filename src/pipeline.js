@@ -30,6 +30,7 @@ import {
   qualifyingReplyFrom,
   consumedCommentMarker,
   foldCommentsIntoEvent,
+  personWroteSince,
 } from './awaiting_info.js';
 import { applyStatus, applyAcceptedOnDispatch } from './status_transition.js';
 
@@ -778,6 +779,25 @@ function _isReplyCheckableTerminal(item, event) {
   return Number.isFinite(updatedAt) && Number.isFinite(resolvedAt) && updatedAt > resolvedAt;
 }
 
+/** updated_at per answered item at which no person had written; lives as long as the process. */
+const _quietAnswered = new Map();
+
+/**
+ * The source stamps by the whole second, so a look counts only when updated_at
+ * is this far back: later comments cannot carry it any more, also when the two
+ * clocks differ a little.
+ */
+const SETTLED_AFTER_MS = 30_000;
+
+/**
+ * True when the comments of an answered issue are worth asking for: it was
+ * updated after the answer, and not only as far as already looked at.
+ */
+function _isAnsweredCheckable(item, event) {
+  const updatedAt = event.metadata?.updated_at ?? '';
+  return Date.parse(updatedAt) > Date.parse(item.resolved_at ?? '') && _quietAnswered.get(item.id) !== updatedAt;
+}
+
 /**
  * Run all events through the full pipeline.
  *
@@ -836,6 +856,11 @@ export async function runPipeline(config, events, adapter) {
       }
     }
     for (const item of latestByEvent.values()) {
+      // 'answered' waits for a person to write again, which is checked below.
+      if (item.status === 'answered') {
+        skipEventIds.add(item.event.id);
+        continue;
+      }
       // 'dispatched' records an execution that completed. 'executing' means only that the
       // intent was recorded before the action; the action may or may not have run (a failed
       // completion write or a crash between the intent write and the action leaves it newest).
@@ -923,16 +948,26 @@ export async function runPipeline(config, events, adapter) {
   // Terminal reply-check (lr-fd56bc): only events this poll shows as updated
   // after their resolved needs_changes item was resolved are looked at, so idle
   // items add no API volume. The terminal entry is never mutated; a qualifying
-  // reply enqueues a fresh verdict that records the old item id.
+  // reply enqueues a fresh verdict that records the old item id. An answered
+  // item (DD-022) is looked at the same way, except that any comment a person
+  // wrote after the answer counts.
   if (typeof adapter.list_comments === 'function') {
     for (const event of events) {
       const latest = latestByEvent.get(event.id);
-      if (!_isReplyCheckableTerminal(latest, event)) {
+      const answered = latest?.status === 'answered';
+      if (answered ? !_isAnsweredCheckable(latest, event) : !_isReplyCheckableTerminal(latest, event)) {
         continue;
       }
       try {
+        const lookedAt = Date.now();
         const comments = await adapter.list_comments(config, event);
-        if (qualifyingReplyFrom(comments, latest) === null) {
+        const replied = answered
+          ? await personWroteSince(config, adapter, comments, latest)
+          : qualifyingReplyFrom(comments, latest) !== null;
+        if (!replied) {
+          if (answered && lookedAt - Date.parse(event.metadata?.updated_at) >= SETTLED_AFTER_MS) {
+            _quietAnswered.set(latest.id, event.metadata?.updated_at);
+          }
           continue;
         }
         record(await processEvent(config, event, adapter, { comments, reassessedFrom: latest.id }));

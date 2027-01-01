@@ -534,7 +534,9 @@ references, as they stand at that time). Release notes are not read. See DD-021.
   closed as not planned gets nothing. Pull requests get nothing.
 - **A person who wrote after the beta notice**: when a person, not an App, commented on
   an open issue after our prerelease notice, the stable release comments and applies
-  `released` but does not close it. The log and `release-notice` say so.
+  `released` but does not close it. The log and `release-notice` say so, and the issue
+  gets a pending queue entry (`queue_reason` `left_open_at_release`, with the release tag
+  and no assessment) unless it has a pending one already.
 - **Links added after the merge** count, except for a pull request whose author has no
   rights on the repository (and is no App) and edited its text at any time after the
   merge, whoever edited it later. An edit whose editor GitHub no longer names counts as

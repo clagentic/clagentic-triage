@@ -22,6 +22,7 @@ import {
   createLifecycleBackoffState,
   runLifecycleCycle,
 } from '../src/lifecycle.js';
+import { enqueue, readAll } from '../src/queue.js';
 import * as githubAdapter from '../src/adapters/github.js';
 import { routeEvent, main } from '../src/cli.js';
 
@@ -840,6 +841,12 @@ function makeReleaseRepo({ pulls = [], issues = {}, notes = '' } = {}) {
     }
     const [, number, rest] = /^\/repos\/owner\/repo\/issues\/(\d+)\/?(.*)$/.exec(pathname);
     const issue = gh.issues[number];
+    if (method === 'GET' && rest === '') {
+      return json({
+        number: Number(number), title: `Issue ${number}`, state: 'open', labels: issue.labels,
+        user: { login: 'reporter', type: 'User' }, repository_url: 'https://api.github.com/repos/owner/repo',
+      });
+    }
     if (method === 'GET') {
       return rest === 'comments' ? json(issue.comments) : json({ labels: issue.labels });
     }
@@ -894,7 +901,12 @@ describe('release step', () => {
     await rm(dir, { recursive: true, force: true });
   });
 
-  const config = () => makeConfig({ github_token: () => 'test-token', lifecycle_state: join(dir, 'state.json') });
+  const config = (more = {}) => makeConfig({
+    github_token: () => 'test-token',
+    lifecycle_state: join(dir, 'state.json'),
+    pending_queue: join(dir, 'pending.jsonl'),
+    ...more,
+  });
   function repo(data) {
     const gh = makeReleaseRepo(data);
     globalThis.fetch = gh.fetch;
@@ -964,6 +976,64 @@ describe('release step', () => {
 
       assert.deepEqual(gh.writes, stableWrites(42));
       assert.deepEqual(Object.values(gh.issues).map((i) => i.comments.length), [1, 1, 1]);
+    });
+  }
+
+  const LEFT_OPEN = [
+    ['AC10: an issue left open gets one pending entry that names the tag', {}, 1],
+    ['AC10: an issue with a pending entry gets none', { pending: true }, 0],
+    ['a failed write of the entry fails the release, and the retry posts nothing twice', { locked: true }, 1],
+  ];
+  for (const [title, row, added] of LEFT_OPEN) {
+    it(title, async (t) => {
+      mock.timers.enable({ apis: ['Date'], now: Date.now() });
+      const gh = repo({ pulls: [pull(1, [42])], issues: { 42: { comments: [ownBeta, person] } } });
+      gh.releases.push(gh.stable);
+      const queue = join(dir, 'pending.jsonl');
+      const own = config(row.locked ? { queue_lock_timeout_ms: 0 } : {});
+      if (row.pending) {
+        await enqueue(own, {
+          event: { id: 'owner/repo#42', repo: 'owner/repo', number: 42 },
+          assessment: { verdict: 'accept', confidence: 0.9 }, queue_reason: 'awaiting_approval',
+        });
+      }
+      if (row.locked) {
+        await writeFile(`${queue}.lock`, JSON.stringify({ pid: process.pid, token: 'held', acquired_at: new Date().toISOString() }));
+      }
+      const state = createLifecycleBackoffState();
+      const first = await runLifecycleCycle(own, githubAdapter, routeEvent, state);
+      assert.equal(first.failed, row.locked ? 1 : 0);
+      if (row.locked) {
+        await rm(`${queue}.lock`);
+      }
+      mock.timers.setTime(Date.now() + 61_000);
+      await runLifecycleCycle(own, githubAdapter, routeEvent, state);
+
+      // Read before release-notice runs, so the entry is the sweep's own.
+      const entries = await readAll(own);
+      const left = entries.filter((i) => i.queue_reason === 'left_open_at_release');
+      assert.equal(left.length, added);
+      assert.equal(entries.length, 1);
+      if (added) {
+        assert.deepEqual(
+          [left[0].status, left[0].release_tag, left[0].assessment.not_assessed, left[0].event.title],
+          ['pending', 'v3', true, 'Issue 42'],
+        );
+      }
+
+      const configPath = join(dir, 'config.json');
+      await writeFile(configPath, JSON.stringify({ source: { repos: ['owner/repo'] }, pending_queue: queue }));
+      const saved = { ...process.env };
+      process.env.HOME = dir;
+      process.env.CLAGENTIC_TRIAGE_GITHUB_TOKEN = 'test-token';
+      delete process.env.CLAGENTIC_TRIAGE_ENV_FILE;
+      t.after(() => { process.env = saved; });
+      const write = process.stdout.write.bind(process.stdout);
+      mock.method(process.stdout, 'write', (chunk, ...rest) => (typeof chunk === 'string' ? true : write(chunk, ...rest)));
+      await main(['node', 'cli', 'release-notice', 'owner/repo', 'v3', '--config', configPath]);
+
+      assert.deepEqual(await readAll(own), entries);
+      assert.deepEqual(gh.writes, stableWrites(42).slice(0, 3));
     });
   }
 

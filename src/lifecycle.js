@@ -30,6 +30,7 @@
 
 import { applyStatus } from './status_transition.js';
 import { applyReleaseNotice } from './release_notify.js';
+import { addLeftOpenItem } from './queue.js';
 import {
   loadRecord,
   saveRecord,
@@ -268,6 +269,17 @@ export async function applyPrReadyForReviewTransition(config, adapter, prEvent) 
 // ---------------------------------------------------------------------------
 
 /**
+ * Put an issue a stable release left open on the list of what waits (DD-022).
+ * A failure throws, so the release is tried again.
+ */
+async function _keepWaiting(config, adapter, issue, releaseTag) {
+  const id = `${issue.repo}#${issue.number}`;
+  const event = (await adapter.get_item?.(config, { repo: issue.repo, number: issue.number }))
+    ?? { id, type: 'issue', title: id, repo: issue.repo, number: issue.number, url: issue.url };
+  await addLeftOpenItem(config, { event, release_tag: releaseTag });
+}
+
+/**
  * What a release does to one issue. Issues closed as not planned get nothing;
  * any other closed issue is told and labelled but left as it is.
  */
@@ -300,6 +312,9 @@ async function _tellIssue(config, adapter, releaseEvent, issue, dryRun) {
   if (leftOpen) {
     console.log(`[lifecycle] ${issue.repo}#${issue.number} left open: a person wrote after the beta notice`);
   }
+  if (leftOpen && !dryRun) {
+    await _keepWaiting(config, adapter, issue, releaseEvent.metadata?.tag_name);
+  }
   if (close && !dryRun) {
     await adapter.close_item_completed(config, { repo: issue.repo, number: issue.number, type: 'issue' });
   }
@@ -327,7 +342,7 @@ async function _tellIssue(config, adapter, releaseEvent, issue, dryRun) {
  *
  * @param {object} config
  * @param {object} adapter - source adapter (get_release_issues,
- *   close_item_completed and what applyReleaseNotice needs)
+ *   close_item_completed, get_item when it has one, and what applyReleaseNotice needs)
  * @param {object} releaseEvent - Normalized Event (type='release')
  * @param {object} [opts]
  * @param {boolean} [opts.dryRun] - make no writing call

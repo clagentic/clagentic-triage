@@ -40,6 +40,8 @@ import {
 import { tmpdir } from 'node:os';
 import { spawnSync, execSync } from 'node:child_process';
 
+import { BIN_DIR } from './fixtures/install-bin-dir.js';
+
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = join(__dirname, '..');
 const INSTALL_SH = join(REPO_ROOT, 'deploy', 'install.sh');
@@ -156,6 +158,7 @@ describe('deploy/install.sh — headless / HOME-unset automation context (lr-f58
 
     const result = runInstallWithoutHome(
       {
+        CLAGENTIC_TRIAGE_BIN_DIR: BIN_DIR,
         CLAGENTIC_TRIAGE_INSTALL_DIR: installDir,
         CLAGENTIC_TRIAGE_GIT_REMOTE: upstreamRepo,
         CLAGENTIC_TRIAGE_GIT_REF: 'main',
