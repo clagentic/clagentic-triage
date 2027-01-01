@@ -211,7 +211,7 @@ describe('deploy/install.sh — run-identity provisioning (lr-7de17d)', () => {
 
     // The data folder itself is handed to the service identity, and nothing
     // else changes its owner.
-    assert.deepEqual(state.chowned, [['clagentic-triage-test:clagentic-triage-test', installDir]]);
+    assert.deepEqual(state.chowned, [['-h', 'clagentic-triage-test:clagentic-triage-test', installDir]]);
   });
 
   it('is idempotent: does not fail or re-invoke useradd/groupadd when the account already exists', () => {
