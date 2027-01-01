@@ -15,10 +15,9 @@
 #
 # Gate logic:
 #   Compare the installed checkout's HEAD commit (after git sync) against
-#   the git ref requested. Equal AND the systemd unit starts the wrapper in
-#   CODE_DIR AND is active -> skip restart. Otherwise (re)install: npm ci,
-#   render the run wrapper, the unit and the command, reload systemd,
-#   (re)start.
+#   the git ref requested. Equal AND the run wrapper, the unit and the command
+#   are what this run would write AND the unit is active -> skip restart.
+#   Otherwise (re)install: npm ci, render the three, reload systemd, (re)start.
 #
 # Override:
 #   CLAGENTIC_TRIAGE_FORCE_UPDATE=1  — bypass the gate, always reinstall/restart.
@@ -86,6 +85,7 @@ SKIP_USER_PROVISION="${CLAGENTIC_TRIAGE_SKIP_USER_PROVISION:-0}"
 
 RUN_WRAPPER_PATH="${CODE_DIR}/deploy/clagentic-triage-run"
 UNIT_PATH="${SYSTEMD_UNIT_DIR}/${SERVICE_NAME}.service"
+COMMAND_PATH="${BIN_DIR}/clagentic-triage"
 
 _log() {
     echo "[clagentic-triage-install] $*"
@@ -197,25 +197,103 @@ _render_shell_template() {
 }
 
 # ---------------------------------------------------------------------------
-# _install_command — put `clagentic-triage` in BIN_DIR (DD-022). A file there
-# without the mark of ours is left alone and the install goes on.
+# _render_command — render `clagentic-triage` for BIN_DIR (DD-022). A file there
+# without the mark of ours is left alone: nothing is rendered and the install
+# goes on.
 # ---------------------------------------------------------------------------
 _COMMAND_MARK="# clagentic-triage:command"
 
-_install_command() {
+_render_command() {
+    # $1 = output path
     local _tmpl="${CODE_DIR}/deploy/clagentic-triage-command.template"
-    local _target="${BIN_DIR}/clagentic-triage"
     if [ ! -f "${_tmpl}" ]; then
         _log "no command template in this checkout; no command installed"
         return 0
     fi
-    if [ ! -L "${_target}" ] && [ -e "${_target}" ] \
-        && ! { [ -f "${_target}" ] && grep -qxF -- "${_COMMAND_MARK}" "${_target}"; }; then
-        _log "leaving ${_target} alone: it is not a command of clagentic-triage; no command installed"
+    if [ ! -L "${COMMAND_PATH}" ] && [ -e "${COMMAND_PATH}" ] \
+        && ! { [ -f "${COMMAND_PATH}" ] && grep -qxF -- "${_COMMAND_MARK}" "${COMMAND_PATH}"; }; then
+        _log "leaving ${COMMAND_PATH} alone: it is not a command of clagentic-triage; no command installed"
         return 0
     fi
 
-    _render_shell_template "${_tmpl}" "${_target}"
+    _render_shell_template "${_tmpl}" "$1"
+}
+
+# Rendered as a full "Environment=..." line only when
+# CLAGENTIC_TRIAGE_GITHUB_APP_PRIVATE_KEY_FILE is set on the installer host;
+# otherwise the placeholder line is deleted outright (not just left blank) so
+# an unset value never ships a dangling Environment= line pointing at an
+# empty path.
+_github_app_key_file_env_line=""
+if [ -n "${GITHUB_APP_PRIVATE_KEY_FILE}" ]; then
+    _github_app_key_file_env_line="Environment=CLAGENTIC_TRIAGE_GITHUB_APP_PRIVATE_KEY_FILE=${GITHUB_APP_PRIVATE_KEY_FILE}"
+fi
+
+_render_template() {
+    # $1 = template path, $2 = output path
+    local _tmpl="$1"
+    local _out="$2"
+    _log "rendering $(basename "${_tmpl}") -> ${_out}"
+    mkdir -p "$(dirname "${_out}")"
+    # Second stage: when no key-file path is configured, delete the
+    # placeholder line outright rather than substituting an empty value
+    # (which would leave a dangling blank line in the unit); otherwise
+    # substitute the resolved Environment= line.
+    local _key_file_stage
+    if [ -n "${_github_app_key_file_env_line}" ]; then
+        _key_file_stage="s#@@GITHUB_APP_PRIVATE_KEY_FILE_ENV_LINE@@#$(_sed_escape_replacement "${_github_app_key_file_env_line}")#g"
+    else
+        _key_file_stage="/@@GITHUB_APP_PRIVATE_KEY_FILE_ENV_LINE@@/d"
+    fi
+    sed \
+        -e "s#@@INSTALL_DIR@@#$(_sed_escape_replacement "${INSTALL_DIR}")#g" \
+        -e "s#@@RUN_USER@@#$(_sed_escape_replacement "${RUN_USER}")#g" \
+        -e "s#@@RUN_GROUP@@#$(_sed_escape_replacement "${RUN_GROUP}")#g" \
+        -e "s#@@ENV_FILE@@#$(_sed_escape_replacement "${ENV_FILE}")#g" \
+        -e "s#@@RUN_WRAPPER_PATH@@#$(_sed_escape_replacement "$(_unit_word "${RUN_WRAPPER_PATH}")")#g" \
+        -e "s#@@NODE_BIN@@#$(_sed_escape_replacement "${NODE_BIN}")#g" \
+        -e "${_key_file_stage}" \
+        "${_tmpl}" > "${_out}"
+}
+
+# ---------------------------------------------------------------------------
+# _render_files — everything the installer writes from a template, for the
+# install and for the check of what is installed alike. Without systemd only
+# the wrapper is written.
+# ---------------------------------------------------------------------------
+_render_files() {
+    # $1 = wrapper path, $2 = unit path, $3 = command path
+    _render_shell_template "${CODE_DIR}/deploy/clagentic-triage-run.template" "$1"
+    if [ "${SKIP_SYSTEMD}" != "1" ]; then
+        _render_template "${CODE_DIR}/deploy/clagentic-triage.service.template" "$2"
+        _render_command "$3"
+    fi
+}
+
+# Set _STALE to the first installed file that is missing or not what this run
+# would write, else to nothing. A command that would not be written does not
+# count; a symbolic link where the installer puts a file of its own does.
+_find_stale_file() {
+    local _dir _new _installed
+    _STALE=""
+    _dir="$(mktemp -d "${TMPDIR:-/tmp}/clagentic-triage-check.XXXXXX")"
+    trap 'rm -rf -- "${_dir}"' EXIT
+    _render_files "${_dir}/wrapper" "${_dir}/unit" "${_dir}/command" >/dev/null
+    for _new in wrapper unit command; do
+        case "${_new}" in
+            wrapper) _installed="${RUN_WRAPPER_PATH}" ;;
+            unit) _installed="${UNIT_PATH}" ;;
+            command) _installed="${COMMAND_PATH}" ;;
+        esac
+        [ -e "${_dir}/${_new}" ] || continue
+        if { [ "${_new}" != "unit" ] && [ -L "${_installed}" ]; } \
+            || ! cmp -s -- "${_dir}/${_new}" "${_installed}"; then
+            _STALE="${_installed}"
+            break
+        fi
+    done
+    rm -rf -- "${_dir}"
+    trap - EXIT
 }
 
 # ---------------------------------------------------------------------------
@@ -339,15 +417,18 @@ else
     fi
     _log "unit active: ${_unit_active}"
 
+    if [ "${INSTALLED_SHA}" = "${REPO_SHA}" ]; then
+        _find_stale_file
+    fi
+
     if [ -z "${INSTALLED_SHA}" ]; then
         _log "install — no prior install marker"
         _do_install=1
     elif [ "${INSTALLED_SHA}" != "${REPO_SHA}" ]; then
         _log "install — source delta: ${INSTALLED_SHA} -> ${REPO_SHA}"
         _do_install=1
-    elif [ "${SKIP_SYSTEMD}" != "1" ] \
-        && ! grep -qxF -- "ExecStart=$(_unit_word "${RUN_WRAPPER_PATH}")" "${UNIT_PATH}" 2>/dev/null; then
-        _log "install — the unit does not start ${RUN_WRAPPER_PATH}"
+    elif [ -n "${_STALE}" ]; then
+        _log "install — ${_STALE} is not what this install would write"
         _do_install=1
     elif [ "${SKIP_SYSTEMD}" != "1" ] && [ "${_unit_active}" = "0" ]; then
         _log "install — source unchanged but unit not active; reinstalling"
@@ -398,51 +479,11 @@ if [ -e "${INSTALL_DIR}/.git" ]; then
     _log "the program files in ${INSTALL_DIR} are no longer used and may be deleted (see docs/DEPLOY.md)"
 fi
 
-# Rendered as a full "Environment=..." line only when
-# CLAGENTIC_TRIAGE_GITHUB_APP_PRIVATE_KEY_FILE is set on the installer host;
-# otherwise the placeholder line is deleted outright (not just left blank) so
-# an unset value never ships a dangling Environment= line pointing at an
-# empty path.
-_github_app_key_file_env_line=""
-if [ -n "${GITHUB_APP_PRIVATE_KEY_FILE}" ]; then
-    _github_app_key_file_env_line="Environment=CLAGENTIC_TRIAGE_GITHUB_APP_PRIVATE_KEY_FILE=${GITHUB_APP_PRIVATE_KEY_FILE}"
-fi
-
-_render_template() {
-    # $1 = template path, $2 = output path
-    local _tmpl="$1"
-    local _out="$2"
-    _log "rendering $(basename "${_tmpl}") -> ${_out}"
-    mkdir -p "$(dirname "${_out}")"
-    # Second stage: when no key-file path is configured, delete the
-    # placeholder line outright rather than substituting an empty value
-    # (which would leave a dangling blank line in the unit); otherwise
-    # substitute the resolved Environment= line.
-    local _key_file_stage
-    if [ -n "${_github_app_key_file_env_line}" ]; then
-        _key_file_stage="s#@@GITHUB_APP_PRIVATE_KEY_FILE_ENV_LINE@@#$(_sed_escape_replacement "${_github_app_key_file_env_line}")#g"
-    else
-        _key_file_stage="/@@GITHUB_APP_PRIVATE_KEY_FILE_ENV_LINE@@/d"
-    fi
-    sed \
-        -e "s#@@INSTALL_DIR@@#$(_sed_escape_replacement "${INSTALL_DIR}")#g" \
-        -e "s#@@RUN_USER@@#$(_sed_escape_replacement "${RUN_USER}")#g" \
-        -e "s#@@RUN_GROUP@@#$(_sed_escape_replacement "${RUN_GROUP}")#g" \
-        -e "s#@@ENV_FILE@@#$(_sed_escape_replacement "${ENV_FILE}")#g" \
-        -e "s#@@RUN_WRAPPER_PATH@@#$(_sed_escape_replacement "$(_unit_word "${RUN_WRAPPER_PATH}")")#g" \
-        -e "s#@@NODE_BIN@@#$(_sed_escape_replacement "${NODE_BIN}")#g" \
-        -e "${_key_file_stage}" \
-        "${_tmpl}" > "${_out}"
-}
-
-_render_shell_template "${CODE_DIR}/deploy/clagentic-triage-run.template" "${RUN_WRAPPER_PATH}"
+_render_files "${RUN_WRAPPER_PATH}" "${UNIT_PATH}" "${COMMAND_PATH}"
 
 if [ "${SKIP_SYSTEMD}" = "1" ]; then
     _log "skipping systemd unit install (CLAGENTIC_TRIAGE_SKIP_SYSTEMD=1)"
 else
-    _render_template "${CODE_DIR}/deploy/clagentic-triage.service.template" "${UNIT_PATH}"
-    _install_command
-
     _log "reloading systemd daemon..."
     systemctl daemon-reload
 

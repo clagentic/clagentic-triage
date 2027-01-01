@@ -142,9 +142,10 @@ installer itself takes effect from the next run.
 
 The gate compares the checkout's HEAD commit against a marker file
 (`.installed-sha` in the code folder) written by the previous successful
-install, and checks that the unit starts the wrapper in the code folder and is
-active. It skips all work (no restart) when all three hold; otherwise it
-reinstalls dependencies, re-renders templates, and restarts the unit.
+install, renders the unit, the wrapper and the command into a temporary folder and
+compares them with the installed ones, and checks that the unit is active. It skips
+all work (no restart) when all of this holds; otherwise it reinstalls dependencies,
+re-renders templates, and restarts the unit.
 
 Set `CLAGENTIC_TRIAGE_FORCE_UPDATE=1` to bypass the gate and force a
 reinstall/restart regardless of state (e.g. to pick up an env file change
@@ -212,7 +213,7 @@ clagentic-triage reply <owner/repo> <number> --body-file answer.md --dry-run
 - The file belongs to the installing user and is replaced on each install. A file there
   that is not this command is left alone, with a line in the log.
 - No command is installed with `CLAGENTIC_TRIAGE_SKIP_SYSTEMD=1`.
-- The installer that installs it is the one you run. A run that skips because the installed revision is current installs nothing;
+- The installer that installs it is the one you run. A run that skips installs nothing;
   `CLAGENTIC_TRIAGE_FORCE_UPDATE=1` reinstalls.
 
 ## Manual CLI operations

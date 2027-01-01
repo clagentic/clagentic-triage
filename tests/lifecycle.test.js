@@ -951,6 +951,7 @@ describe('release step', () => {
     ['a pull request whose merge commit is outside the range does not count', { mergeCommit: 'elsewhere' }, {}, []],
     ['pull requests of a commit and closing issues are read to the last page', { paged: true, closes: [42, 43] }, {}, [...stableWrites(42), ...stableWrites(43)]],
     ['AC16: a person wrote after the beta notice, so it stays open', {}, { 42: { comments: [ownBeta, person] } }, stableWrites(42).slice(0, 3)],
+    ['a login ending in [bot] is not a person, whatever its type', {}, { 42: { comments: [ownBeta, { body: 'Note.', user: { login: 'helper[bot]', type: 'User' } }] } }, stableWrites(42)],
     ['AC17: the beta notice of the same tag does not stand for the stable one', {}, { 42: { comments: [ownBeta] } }, stableWrites(42)],
   ];
   for (const [title, more, issues, writes] of TOLD) {
@@ -1236,7 +1237,7 @@ describe('release step', () => {
       name: `AC3: a person wrote after the beta notice, so a pending entry ${age} than it stays and the issue open`,
       run: async (t) => {
         const beta = notice(BETA_TEXT, ago(2));
-        const gh = repo({ pulls: [pull(1, [42])], issues: { 42: { comments: [beta, { ...person, user: { login: 'someone[bot]x' } }] } } });
+        const gh = repo({ pulls: [pull(1, [42])], issues: { 42: { comments: [beta, person] } } });
         await write(entry(42, ago(hours)));
         gh.releases.push(gh.beta);
         await releaseNotice(t, 'v2');
