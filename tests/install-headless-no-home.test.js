@@ -1,33 +1,22 @@
 /**
- * Regression coverage for lr-f580b9: deploy/install.sh must complete
+ * Regression coverage: deploy/install.sh must complete
  * end-to-end (git-sync AND npm ci) when invoked with HOME unset entirely —
- * the exact shape of NAOMI's post_merge_steps automation context (no PAM
- * session, no interactive login, no inherited HOME).
- *
- * Verified live failure: NAOMI's post-merge install of PR #27 failed with
- * "fatal: $HOME not set" (exit 128) from `git config --global`, the moment
- * install.sh tried to register safe.directory in the invoking user's global
- * gitconfig with no HOME to resolve `~/.gitconfig` against. npm ci was
- * flagged as the next likely HOME casualty (its cache/config resolution
- * also depends on `~`).
+ * the shape of a headless automation context (no PAM session, no interactive
+ * login, no inherited HOME), where anything resolving `~` aborts.
  *
  * This suite reproduces the automation context directly rather than
  * stubbing it away:
  *   - HOME is deleted from the child environment outright (not set to "" —
  *     unset, matching the live failure exactly).
- *   - git-sync runs against a service-user-owned checkout (mirrors the
- *     cross-owner condition from lr-d2644c/install-cross-owner-git-sync
- *     .test.js), so both HOME-unset and cross-owner conditions are live at
- *     once, exactly as NAOMI's real run hit them together.
+ *   - git-sync makes a first clone into the code folder.
  *   - npm ci runs for real (no stub) against this repo's own
  *     package.json/package-lock.json, which declare zero dependencies —
  *     genuinely exercises `npm ci --omit=dev` end to end without requiring
  *     network access to fetch anything.
  *
- * Requires running as root (uid 0) to chown to another account, matching
- * this project's CI/deploy context (install.sh itself requires root for
- * /etc/systemd/system, /opt, and useradd — see docs/DEPLOY.md). Skips
- * itself when not root or when the `nobody` account is unavailable.
+ * Requires running as root (uid 0) to give the data folder to another
+ * account. Skips itself when not root or when the `nobody` account is
+ * unavailable.
  */
 
 import { describe, it, before, after } from 'node:test';
@@ -35,29 +24,19 @@ import assert from 'node:assert/strict';
 import { fileURLToPath } from 'node:url';
 import { dirname, join } from 'node:path';
 import {
-  mkdtempSync, mkdirSync, writeFileSync, chmodSync, rmSync, readFileSync, existsSync, chownSync, copyFileSync,
+  mkdtempSync, mkdirSync, writeFileSync, chmodSync, rmSync, readFileSync, existsSync, copyFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { spawnSync, execSync } from 'node:child_process';
 
-import { BIN_DIR } from './fixtures/install-bin-dir.js';
+import { sandboxEnv } from './fixtures/install-bin-dir.js';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = join(__dirname, '..');
 const INSTALL_SH = join(REPO_ROOT, 'deploy', 'install.sh');
 
 const IS_ROOT = process.getuid ? process.getuid() === 0 : false;
-let NOBODY_UID = null;
-let NOBODY_GID = null;
-try {
-  const out = execSync('id -u nobody', { encoding: 'utf8' }).trim();
-  NOBODY_UID = parseInt(out, 10);
-  NOBODY_GID = parseInt(execSync('id -g nobody', { encoding: 'utf8' }).trim(), 10);
-} catch {
-  // nobody account unavailable — suite will skip.
-}
-
-const CAN_RUN = IS_ROOT && Number.isInteger(NOBODY_UID);
+const CAN_RUN = IS_ROOT && spawnSync('id', ['-u', 'nobody']).status === 0;
 
 /**
  * Stub only the non-git, non-npm external commands install.sh shells out
@@ -139,63 +118,35 @@ describe('deploy/install.sh — headless / HOME-unset automation context (lr-f58
     assert.match(result.stderr, /HOME.*not set|failed to expand user dir/i);
   });
 
-  it('install.sh completes git-sync AND npm ci with HOME unset, against a service-user-owned checkout', () => {
+  it('install.sh completes git-sync AND npm ci with HOME unset', () => {
     const caseDir = join(workDir, 'headless-install');
-    const installDir = join(caseDir, 'opt', 'clagentic-triage');
-    const unitDir = join(caseDir, 'systemd');
+    const codeDir = join(caseDir, 'code');
     mkdirSync(caseDir, { recursive: true });
-    mkdirSync(unitDir, { recursive: true });
-
-    // Pre-seed installDir as a clone already owned by a different user
-    // (nobody stands in for RUN_USER), mirroring a prior successful
-    // install's chown step — reproduces both HOME-unset AND cross-owner
-    // conditions simultaneously, exactly as NAOMI's live run hit them.
-    execSync(`git clone -q "${upstreamRepo}" "${installDir}"`);
-    chownSync(installDir, NOBODY_UID, NOBODY_GID);
-    chownSync(join(installDir, '.git'), NOBODY_UID, NOBODY_GID);
-
-    const nonGitBin = makeFakeSystemCommands(caseDir);
 
     const result = runInstallWithoutHome(
       {
-        CLAGENTIC_TRIAGE_BIN_DIR: BIN_DIR,
-        CLAGENTIC_TRIAGE_INSTALL_DIR: installDir,
+        ...sandboxEnv(caseDir),
         CLAGENTIC_TRIAGE_GIT_REMOTE: upstreamRepo,
         CLAGENTIC_TRIAGE_GIT_REF: 'main',
-        CLAGENTIC_TRIAGE_SYSTEMD_UNIT_DIR: unitDir,
         CLAGENTIC_TRIAGE_RUN_USER: 'nobody',
         CLAGENTIC_TRIAGE_RUN_GROUP: 'nogroup',
         CLAGENTIC_TRIAGE_FORCE_UPDATE: '1',
         TMPDIR: caseDir,
       },
-      nonGitBin,
+      makeFakeSystemCommands(caseDir),
     );
 
     assert.equal(result.status, 0, `install.sh failed with HOME unset: ${result.stderr}\n${result.stdout}`);
     assert.doesNotMatch(result.stderr, /HOME.*not set/i, 'no subtool should trip on a missing HOME');
     assert.doesNotMatch(result.stdout, /HOME.*not set/i);
-    assert.doesNotMatch(result.stderr, /dubious ownership/i, 'git-sync must not hit the dubious-ownership error either');
 
-    // git-sync actually progressed (real HEAD resolved from the real
-    // clone) — not just that the script didn't crash. This verification
-    // call is the test's own git invocation (not install.sh's), so it must
-    // pass its own -c safe.directory — install.sh's stateless fix does not
-    // (and must not) leave any trust behind for other invocations to ride on.
-    const repoSha = execSync(`git -c safe.directory="${installDir}" -C "${installDir}" rev-parse HEAD`, { encoding: 'utf8' }).trim();
+    const repoSha = execSync(`git -C "${codeDir}" rev-parse HEAD`, { encoding: 'utf8' }).trim();
     assert.match(repoSha, /^[0-9a-f]{40}$/);
-    assert.ok(existsSync(join(installDir, '.installed-sha')));
-    assert.equal(readFileSync(join(installDir, '.installed-sha'), 'utf8').trim(), repoSha);
+    assert.equal(readFileSync(join(codeDir, '.installed-sha'), 'utf8').trim(), repoSha);
 
-    // npm ci actually ran for real (not skipped, not stubbed) against a
-    // zero-dependency package.json/package-lock.json — npm doesn't create
-    // node_modules when there is nothing to install, so the strongest
-    // real-execution signal is the deterministic cache directory install.sh
-    // now pins via npm_config_cache (the actual behaviour under test):
-    // proves npm resolved and used that path instead of trying (and
-    // failing) to fall back to $HOME/.npm with HOME unset.
-    assert.ok(
-      existsSync(join(installDir, '.npm-cache')),
-      'npm ci should have used the deterministic npm_config_cache path instead of a HOME-relative default',
-    );
+    // npm ci ran for real against a zero-dependency package-lock.json. It makes
+    // no node_modules then, so the pinned cache directory shows that it did
+    // not fall back to a HOME-relative default.
+    assert.ok(existsSync(join(codeDir, '.npm-cache')));
   });
 });

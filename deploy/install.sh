@@ -1,19 +1,24 @@
 #!/usr/bin/env bash
-# install.sh — idempotent install/update funnel for clagentic-triage (lr-47370c)
+# install.sh — idempotent install/update funnel for clagentic-triage
 #
 # Single entry point for both first-time install and every subsequent
-# update. Every caller (NAOMI post_merge_steps, a manual operator run, CI)
-# routes through this script so the idempotency gate applies everywhere,
-# not just one call site. Modeled on lore-archivist's deploy/archivist-update.sh
-# + archivist-deploy.sh (see /workspace/lore/repo/deploy/ in the LORE repo),
-# adapted for a bare Node systemd service instead of a Docker container.
+# update. Every caller (a deploy step, a manual run, CI) routes through this
+# script so the idempotency gate applies everywhere, not just one call site.
+#
+# Two folders with two owners:
+#   CODE_DIR     the git checkout, node_modules, the npm cache, the record of
+#                the installed commit and the run wrapper. Belongs to the
+#                installing user.
+#   INSTALL_DIR  the service's data: its working directory, the config file,
+#                the queue and .triage/. Belongs to the service's user. No git
+#                command runs there and nothing in it is read or executed.
 #
 # Gate logic:
 #   Compare the installed checkout's HEAD commit (after git sync) against
-#   the git ref requested. Equal AND the systemd unit is active -> skip
-#   restart. A source delta OR an inactive/missing unit triggers a
-#   (re)install: npm ci, render unit + run-wrapper templates, reload
-#   systemd, (re)start.
+#   the git ref requested. Equal AND the systemd unit starts the wrapper in
+#   CODE_DIR AND is active -> skip restart. Otherwise (re)install: npm ci,
+#   render the run wrapper, the unit and the command, reload systemd,
+#   (re)start.
 #
 # Override:
 #   CLAGENTIC_TRIAGE_FORCE_UPDATE=1  — bypass the gate, always reinstall/restart.
@@ -27,26 +32,24 @@
 # deploy/.env.example. No hostnames, install paths, tokens, org/repo names,
 # or usernames are hardcoded in this script; this repo is public (FSL-1.1-MIT).
 #
-# Location once installed: ${INSTALL_DIR}/deploy/install.sh (shipped via the
-# git-sync step below, so the script self-updates on every run after the
-# first invocation on a given host).
+# Location once installed: ${CODE_DIR}/deploy/install.sh. The git sync below
+# updates that copy, so a change to this script takes effect from the next run.
 
 set -euo pipefail
 
+# Whatever the caller's umask, the service's user must be able to read what
+# this run writes, and must not be able to write it.
+umask 022
+
 # ---------------------------------------------------------------------------
-# HOME safety guard (lr-f580b9) — headless automation contexts (NAOMI
-# post_merge_steps, systemd with no PAM session, minimal CI) invoke this
-# script with HOME unset entirely, not just empty. Every subtool that
-# resolves a per-user config/cache path under `~` (git's global config,
-# npm's cache/config resolution) aborts with "$HOME not set" the moment it
-# tries to expand `~` with no HOME in the environment — verified live on
-# PR #27's post-merge install, exit 128 from `git config --global`.
+# HOME safety guard — headless automation contexts (a deploy step, systemd
+# with no PAM session, minimal CI) invoke this script with HOME unset
+# entirely, not just empty. Every subtool that resolves a per-user
+# config/cache path under `~` (git, npm) aborts the moment it tries to expand
+# `~` with no HOME in the environment.
 #
-# Fix the class: guarantee HOME is always set to *something* before any
-# subtool runs, so no subtool ever trips on a missing HOME. The value only
-# needs to be a writable directory a throwaway HOME can point at — nothing
-# reads meaningful state from it, so a deterministic per-run temp directory
-# is sufficient and avoids depending on any pre-existing path on the host.
+# Guarantee HOME is always set to *something* before any subtool runs. Nothing
+# meaningful is read from it, so a per-run temp directory is sufficient.
 # ---------------------------------------------------------------------------
 if [ -z "${HOME:-}" ]; then
     HOME="$(mktemp -d "${TMPDIR:-/tmp}/clagentic-triage-install-home.XXXXXX")"
@@ -55,9 +58,12 @@ fi
 
 # ---------------------------------------------------------------------------
 # Config — all paths via env or well-known generic defaults; no hardcoded
-# operator values (CLAUDE.md rule 11 / task lr-47370c hard constraint).
+# operator values.
 # ---------------------------------------------------------------------------
 INSTALL_DIR="${CLAGENTIC_TRIAGE_INSTALL_DIR:-/opt/clagentic-triage}"
+# In its physical form: src/cli.js runs its main function only when it was
+# started by its own real path.
+CODE_DIR="$(realpath -m -- "${CLAGENTIC_TRIAGE_CODE_DIR:-/usr/local/lib/clagentic-triage}")"
 GIT_REMOTE="${CLAGENTIC_TRIAGE_GIT_REMOTE:-https://github.com/clagentic/clagentic-triage}"
 GIT_REF="${CLAGENTIC_TRIAGE_GIT_REF:-main}"
 SERVICE_NAME="${CLAGENTIC_TRIAGE_SERVICE_NAME:-clagentic-triage}"
@@ -67,7 +73,7 @@ SYSTEMD_UNIT_DIR="${CLAGENTIC_TRIAGE_SYSTEMD_UNIT_DIR:-/etc/systemd/system}"
 ENV_FILE="${CLAGENTIC_TRIAGE_ENV_FILE:-/etc/clagentic-triage/triage.env}"
 NODE_BIN="${CLAGENTIC_TRIAGE_NODE_BIN:-/usr/bin/node}"
 BIN_DIR="${CLAGENTIC_TRIAGE_BIN_DIR:-/usr/local/bin}"
-# GitHub App private key file path (lr-4f59b5). Rendered into the unit's
+# GitHub App private key file path. Rendered into the unit's
 # EnvironmentFile-adjacent Environment= line so a fresh install supports
 # GitHub App auth via a mounted/deployed key file without a manual ExecStart
 # override. Configurable per-host; unset by default (PAT or inline-env PEM
@@ -78,7 +84,7 @@ SKIP_NPM_CI="${CLAGENTIC_TRIAGE_SKIP_NPM_CI:-0}"
 SKIP_SYSTEMD="${CLAGENTIC_TRIAGE_SKIP_SYSTEMD:-0}"
 SKIP_USER_PROVISION="${CLAGENTIC_TRIAGE_SKIP_USER_PROVISION:-0}"
 
-RUN_WRAPPER_PATH="${INSTALL_DIR}/deploy/clagentic-triage-run"
+RUN_WRAPPER_PATH="${CODE_DIR}/deploy/clagentic-triage-run"
 UNIT_PATH="${SYSTEMD_UNIT_DIR}/${SERVICE_NAME}.service"
 
 _log() {
@@ -89,7 +95,7 @@ _log() {
 # _provision_run_identity — idempotently ensure RUN_GROUP/RUN_USER exist
 # before the rendered unit ever references them as User=/Group=. Without
 # this, a fresh host renders a unit pointing at a nonexistent account and
-# systemd fails every start with status=217/USER (lr-7de17d).
+# systemd fails every start with status=217/USER.
 #
 # Skips silently when SKIP_SYSTEMD=1 (no unit is rendered, so there is
 # nothing to provision for) or when SKIP_USER_PROVISION=1 (operator manages
@@ -98,14 +104,10 @@ _log() {
 # unavailable), fails loudly with an actionable message instead of writing
 # a unit that can never start — never a silent no-op.
 #
-# Called from Step 3 below (search "_provision_run_identity" in this file)
-# strictly before the unit is rendered/enabled/restarted, so install.sh
-# never enables a unit whose User= does not resolve. This does not cover
-# drift between install runs — an account removed from the host after a
-# successful install without a subsequent re-install — which is what the
-# rendered unit's own ExecStartPre identity guard and
-# StartLimitIntervalSec/StartLimitBurst bounds are for (see
-# deploy/clagentic-triage.service.template).
+# Called from Step 3 below strictly before the unit is rendered, enabled or
+# restarted. An account removed from the host after a successful install makes
+# systemd refuse the start (status 217/USER or 216/GROUP), bounded by the
+# unit's StartLimitIntervalSec/StartLimitBurst.
 # ---------------------------------------------------------------------------
 _provision_run_identity() {
     if [ "${SKIP_USER_PROVISION}" = "1" ]; then
@@ -167,16 +169,41 @@ _sed_escape_replacement() {
     printf '%s' "$1" | sed -e 's/\\/\\\\/g' -e 's/&/\\\&/g' -e 's/#/\\#/g'
 }
 
+# A value as one quoted word of a unit's ExecStart=.
+_unit_word() {
+    printf '"%s"' "$(printf '%s' "$1" | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g' -e 's/%/%%/g')"
+}
+# _render_shell_template — render a template that is a shell script. Written
+# beside the target and renamed over it, so a symbolic link there is replaced,
+# never written through, and a failed render leaves the old file in place.
+_render_shell_template() {
+    # $1 = template path, $2 = output path
+    local _tmpl="$1"
+    local _out="$2"
+    local _name _value _tmp
+    local -a _edits=()
+    for _name in INSTALL_DIR CODE_DIR RUN_USER RUN_GROUP NODE_BIN ENV_FILE GITHUB_APP_PRIVATE_KEY_FILE; do
+        # %q: each value lands in a script that is run.
+        printf -v _value '%q' "${!_name}"
+        _edits+=(-e "s#@@${_name}@@#$(_sed_escape_replacement "${_value}")#g")
+    done
+
+    _log "rendering $(basename "${_tmpl}") -> ${_out}"
+    mkdir -p "$(dirname "${_out}")"
+    _tmp="$(mktemp "$(dirname "${_out}")/.clagentic-triage.XXXXXX")"
+    sed "${_edits[@]}" "${_tmpl}" > "${_tmp}"
+    chmod 0755 "${_tmp}"
+    mv -fT "${_tmp}" "${_out}"
+}
+
 # ---------------------------------------------------------------------------
-# _install_command — put `clagentic-triage` in BIN_DIR (DD-022). The command is
-# run as root, so it is written by this (installing) user beside the target and
-# renamed over it: a symbolic link there is replaced, never written through. A
-# file there without the mark of ours is left alone and the install goes on.
+# _install_command — put `clagentic-triage` in BIN_DIR (DD-022). A file there
+# without the mark of ours is left alone and the install goes on.
 # ---------------------------------------------------------------------------
 _COMMAND_MARK="# clagentic-triage:command"
 
 _install_command() {
-    local _tmpl="${INSTALL_DIR}/deploy/clagentic-triage-command.template"
+    local _tmpl="${CODE_DIR}/deploy/clagentic-triage-command.template"
     local _target="${BIN_DIR}/clagentic-triage"
     if [ ! -f "${_tmpl}" ]; then
         _log "no command template in this checkout; no command installed"
@@ -188,28 +215,75 @@ _install_command() {
         return 0
     fi
 
-    local _name _value _tmp
-    local -a _edits=()
-    for _name in INSTALL_DIR RUN_USER RUN_GROUP NODE_BIN ENV_FILE GITHUB_APP_PRIVATE_KEY_FILE; do
-        # %q: each value lands in a script that root runs.
-        printf -v _value '%q' "${!_name}"
-        _edits+=(-e "s#@@${_name}@@#$(_sed_escape_replacement "${_value}")#g")
-    done
-
-    _log "installing command ${_target}"
-    mkdir -p "${BIN_DIR}"
-    _tmp="$(mktemp "${BIN_DIR}/.clagentic-triage.XXXXXX")"
-    sed "${_edits[@]}" "${_tmpl}" > "${_tmp}"
-    chmod 0755 "${_tmp}"
-    mv -fT "${_tmp}" "${_target}"
+    _render_shell_template "${_tmpl}" "${_target}"
 }
 
 # ---------------------------------------------------------------------------
-# Shell-level mutex — prevent concurrent install/update runs racing on the
-# same host (e.g. two NAOMI post-merge invocations overlapping).
+# _check_code_dir — the code folder belongs to the installing user. It and the
+# data folder are apart: neither is the other nor lies in it. Neither it nor a
+# folder above it may belong to the service's user or be writable by that user,
+# its group or everybody. One exception: a folder with the sticky bit further
+# up is fine when the next folder below it on the path exists already (and, by
+# the check of that folder, does not belong to the service's user). The folder
+# that directly holds the code folder and the lock file has no exception.
+# Checked before anything is changed.
 # ---------------------------------------------------------------------------
-_LOCK_FILE="${TMPDIR:-/tmp}/clagentic-triage-install.lock"
-exec 9>"${_LOCK_FILE}"
+_reject_code_dir() {
+    _log "FATAL: cannot use the code folder ${CODE_DIR}: $1. Set CLAGENTIC_TRIAGE_CODE_DIR to another folder."
+    exit 1
+}
+
+_check_code_dir() {
+    local _data _uid _gids _dir _below _stat _owner _group _mode _sticky_above
+
+    _data="$(realpath -m -- "${INSTALL_DIR}")"
+    case "${CODE_DIR%/}/" in
+        "${_data%/}/"*) _reject_code_dir "it is the data folder ${INSTALL_DIR} or lies in it" ;;
+    esac
+    case "${_data%/}/" in
+        "${CODE_DIR%/}/"*) _reject_code_dir "the data folder ${INSTALL_DIR} lies in it" ;;
+    esac
+
+    # Both are empty for an account that is not made yet.
+    _uid="$(id -u "${RUN_USER}" 2>/dev/null || true)"
+    _gids=" $( { getent group "${RUN_GROUP}" | cut -d: -f3; id -G "${RUN_USER}"; } 2>/dev/null | tr '\n' ' ' || true) "
+
+    _dir="${CODE_DIR}"
+    _below=""
+    while :; do
+        if [ -e "${_dir}" ]; then
+            _stat="$(stat -c '%u %g %a' -- "${_dir}")"
+            read -r _owner _group _mode <<< "${_stat}"
+            if [ "${_owner}" = "${_uid}" ]; then
+                _reject_code_dir "${_dir} belongs to the service's user ${RUN_USER}"
+            fi
+            _sticky_above=0
+            if (( 8#${_mode} & 01000 )) && [ -n "${_below}" ] \
+                && [ "${_below}" != "${CODE_DIR}" ] && [ -e "${_below}" ]; then
+                _sticky_above=1
+            fi
+            if [ "${_sticky_above}" = "0" ]; then
+                if (( 8#${_mode} & 2 )) \
+                    || { (( 8#${_mode} & 020 )) && [[ "${_gids}" == *" ${_group} "* ]]; }; then
+                    _reject_code_dir "${_dir} is writable by the service's user or its group"
+                fi
+            fi
+        fi
+        [ "${_dir}" = "/" ] && break
+        _below="${_dir}"
+        _dir="$(dirname "${_dir}")"
+    done
+}
+
+_check_code_dir
+
+# ---------------------------------------------------------------------------
+# Shell-level mutex — prevent concurrent install/update runs racing on the
+# same host (e.g. another install or update).
+# ---------------------------------------------------------------------------
+_LOCK_FILE="${CODE_DIR}.lock"
+mkdir -p "$(dirname "${CODE_DIR}")"
+exec 9>>"${_LOCK_FILE}"
 if ! flock -n 9; then
     _log "skip — another install/update already running (lock held by $(cat "${_LOCK_FILE}" 2>/dev/null || echo unknown))"
     exit 0
@@ -218,47 +292,31 @@ echo $$ > "${_LOCK_FILE}"
 
 # ---------------------------------------------------------------------------
 # Step 1 — git sync (clone on first run, fetch+checkout thereafter). Always
-# idempotent regardless of prior state.
-#
-# Cross-owner safe.directory (lr-d2644c, hardened stateless in lr-f580b9):
-# install.sh hands INSTALL_DIR's ownership to RUN_USER at the end of every
-# install run (see the chown below), but the invoking user for a given run
-# (e.g. NAOMI's post-merge automation, or a manual operator run) may be
-# root or a different account. Git >= 2.35.2 refuses to operate on a repo
-# owned by a different user ("detected dubious ownership") unless that path
-# is explicitly trusted via `safe.directory`.
-#
-# The original fix registered safe.directory in the invoking user's global
-# gitconfig (`git config --global --add`), which requires a writable HOME —
-# exactly what a headless automation context (NAOMI post_merge_steps, no
-# PAM session, no interactive login) does not reliably have, causing
-# "fatal: $HOME not set" (verified live on PR #27's post-merge install,
-# exit 128). Replaced with the stateless per-invocation form: every git
-# command that touches INSTALL_DIR passes `-c safe.directory="${INSTALL_DIR}"`
-# on its own command line. This trusts the path for that one invocation
-# only — no global config file is read or written, so there is no HOME
-# dependency and no membership-guard/dedup logic needed at all.
+# idempotent regardless of prior state. A first clone is made beside the
+# target and renamed, so a failed clone leaves no half-made checkout.
 # ---------------------------------------------------------------------------
-_git() {
-    git -c safe.directory="${INSTALL_DIR}" "$@"
-}
-
-if [ ! -d "${INSTALL_DIR}/.git" ]; then
-    _log "no checkout found at ${INSTALL_DIR}; cloning ${GIT_REMOTE}"
-    mkdir -p "$(dirname "${INSTALL_DIR}")"
-    _git clone "${GIT_REMOTE}" "${INSTALL_DIR}"
+if [ ! -d "${CODE_DIR}/.git" ]; then
+    _log "no checkout found at ${CODE_DIR}; cloning ${GIT_REMOTE}"
+    _clone_dir="$(mktemp -d "${CODE_DIR}.clone.XXXXXX")"
+    trap 'rm -rf -- "${_clone_dir}"' EXIT
+    git clone "${GIT_REMOTE}" "${_clone_dir}"
+    chmod 0755 "${_clone_dir}"
+    mv -T "${_clone_dir}" "${CODE_DIR}"
+    trap - EXIT
 fi
 
-_log "syncing git: ${INSTALL_DIR} (ref=${GIT_REF})"
-_git -C "${INSTALL_DIR}" fetch origin "${GIT_REF}"
+_log "syncing git: ${CODE_DIR} (ref=${GIT_REF})"
+git -C "${CODE_DIR}" fetch origin "${GIT_REF}"
 # reset --hard tolerates a dirty working tree (e.g. files staged in for
 # bootstrapping). Safe because this is a pure deploy checkout — no
 # intentional local work lives here.
-_git -C "${INSTALL_DIR}" checkout "${GIT_REF}"
-_git -C "${INSTALL_DIR}" reset --hard "origin/${GIT_REF}"
+git -C "${CODE_DIR}" checkout "${GIT_REF}"
+git -C "${CODE_DIR}" reset --hard "origin/${GIT_REF}"
 
-REPO_SHA="$(_git -C "${INSTALL_DIR}" rev-parse HEAD)"
+REPO_SHA="$(git -C "${CODE_DIR}" rev-parse HEAD)"
 _log "repo HEAD: ${REPO_SHA}"
+
+_installed_sha_file="${CODE_DIR}/.installed-sha"
 
 # ---------------------------------------------------------------------------
 # Step 2 — Force override
@@ -270,7 +328,6 @@ else
     _do_install=0
 
     INSTALLED_SHA=""
-    _installed_sha_file="${INSTALL_DIR}/.installed-sha"
     if [ -f "${_installed_sha_file}" ]; then
         INSTALLED_SHA="$(cat "${_installed_sha_file}")"
     fi
@@ -288,6 +345,10 @@ else
     elif [ "${INSTALLED_SHA}" != "${REPO_SHA}" ]; then
         _log "install — source delta: ${INSTALLED_SHA} -> ${REPO_SHA}"
         _do_install=1
+    elif [ "${SKIP_SYSTEMD}" != "1" ] \
+        && ! grep -qxF -- "ExecStart=$(_unit_word "${RUN_WRAPPER_PATH}")" "${UNIT_PATH}" 2>/dev/null; then
+        _log "install — the unit does not start ${RUN_WRAPPER_PATH}"
+        _do_install=1
     elif [ "${SKIP_SYSTEMD}" != "1" ] && [ "${_unit_active}" = "0" ]; then
         _log "install — source unchanged but unit not active; reinstalling"
         _do_install=1
@@ -301,53 +362,14 @@ fi
 # Step 3 — Install path: run-identity, deps, template rendering, systemd
 # (re)load+restart
 # ---------------------------------------------------------------------------
-GETENT_BIN=""
 if [ "${SKIP_SYSTEMD}" = "1" ]; then
     _log "skipping run-identity provisioning (CLAGENTIC_TRIAGE_SKIP_SYSTEMD=1; no unit will be rendered)"
 else
     _provision_run_identity
-
-    # getent's absolute path, resolved at render time rather than hardcoded
-    # in the unit template: ExecStartPre= requires an absolute path since it
-    # does not consult PATH, but that path is not guaranteed to be
-    # /usr/bin/getent on every distro. Same command -v resolution
-    # _provision_run_identity already relies on for useradd/groupadd; fails
-    # loudly if getent is not found rather than rendering an ExecStartPre
-    # line that can never succeed.
-    #
-    # Gated on SKIP_SYSTEMD (not run unconditionally at config time): a
-    # SKIP_SYSTEMD=1 host renders no unit at all, so requiring getent to be
-    # on PATH there is a spurious hard dependency — e.g. a dry-run or a host
-    # where systemd is managed out-of-band and getent genuinely isn't
-    # installed. GETENT_BIN stays "" in that case; _render_template's sed
-    # still runs (for the run-wrapper template, which never uses this
-    # placeholder) with an empty substitution that is simply never used.
-    GETENT_BIN="$(command -v getent || true)"
-    if [ -z "${GETENT_BIN}" ]; then
-        echo "[clagentic-triage-install] FATAL: 'getent' is not available on PATH." >&2
-        echo "[clagentic-triage-install] The rendered unit's ExecStartPre identity guard requires it." >&2
-        exit 1
-    fi
-    # ExecStartPre= in the unit template requires an absolute path (it does
-    # not consult PATH at all), so a relative resolution from `command -v`
-    # (e.g. a PATH entry like "." or a shell-function/alias substitute is
-    # never expected here, but a non-absolute PATH entry is a real
-    # misconfiguration systemd would silently fail on) must be caught here
-    # at render time, not left to surface as an opaque unit-start failure
-    # later.
-    case "${GETENT_BIN}" in
-        /*) ;;
-        *)
-            echo "[clagentic-triage-install] FATAL: resolved getent path '${GETENT_BIN}' is not absolute." >&2
-            echo "[clagentic-triage-install] Check for a non-absolute PATH entry ahead of the real getent binary." >&2
-            exit 1
-            ;;
-    esac
-
-    # Before the checkout is handed to the service user below, so the template
-    # is read while git sync has just written it.
-    _install_command
 fi
+
+# Without its record a run that fails from here on is repeated by the next one.
+rm -f -- "${_installed_sha_file}"
 
 if [ "${SKIP_NPM_CI}" = "1" ]; then
     _log "skipping npm ci (CLAGENTIC_TRIAGE_SKIP_NPM_CI=1)"
@@ -358,20 +380,22 @@ else
     # throwaway per-run temp dir — pin npm's cache explicitly rather than
     # relying on HOME's incidental value, so cache location stays
     # deterministic and doesn't shift with whatever HOME happens to be.
-    NPM_CACHE_DIR="${CLAGENTIC_TRIAGE_NPM_CACHE_DIR:-${INSTALL_DIR}/.npm-cache}"
-    (cd "${INSTALL_DIR}" && npm_config_cache="${NPM_CACHE_DIR}" npm ci --omit=dev)
+    NPM_CACHE_DIR="${CLAGENTIC_TRIAGE_NPM_CACHE_DIR:-${CODE_DIR}/.npm-cache}"
+    (cd "${CODE_DIR}" && npm_config_cache="${NPM_CACHE_DIR}" npm ci --omit=dev)
 fi
 
+# The data folder. Only the folder itself is handed to the service's user;
+# nothing inside it changes its owner.
+if [ ! -d "${INSTALL_DIR}" ]; then
+    _log "creating data folder ${INSTALL_DIR}"
+    mkdir -p "${INSTALL_DIR}"
+fi
 if [ "${SKIP_SYSTEMD}" != "1" ]; then
-    # WorkingDirectory in the rendered unit is INSTALL_DIR, and the service
-    # writes runtime state there (e.g. .triage/*.jsonl, cwd-relative — see
-    # src/queue.js, src/task_index.js). Hand ownership to the service
-    # identity (after git sync + npm ci, both done as the installer's own
-    # user/root, so root-owned node_modules are re-owned too) so it can
-    # read its own checkout and write its own state without relaxing
-    # systemd's ProtectHome/ProtectSystem hardening.
-    _log "setting ownership of ${INSTALL_DIR} to ${RUN_USER}:${RUN_GROUP}"
-    chown -R "${RUN_USER}:${RUN_GROUP}" "${INSTALL_DIR}"
+    # -h, and no trailing slash: a link here is never followed.
+    chown -h "${RUN_USER}:${RUN_GROUP}" "${INSTALL_DIR%"${INSTALL_DIR##*[!/]}"}"
+fi
+if [ -e "${INSTALL_DIR}/.git" ]; then
+    _log "the program files in ${INSTALL_DIR} are no longer used and may be deleted (see docs/DEPLOY.md)"
 fi
 
 # Rendered as a full "Environment=..." line only when
@@ -405,26 +429,19 @@ _render_template() {
         -e "s#@@RUN_USER@@#$(_sed_escape_replacement "${RUN_USER}")#g" \
         -e "s#@@RUN_GROUP@@#$(_sed_escape_replacement "${RUN_GROUP}")#g" \
         -e "s#@@ENV_FILE@@#$(_sed_escape_replacement "${ENV_FILE}")#g" \
-        -e "s#@@RUN_WRAPPER_PATH@@#$(_sed_escape_replacement "${RUN_WRAPPER_PATH}")#g" \
+        -e "s#@@RUN_WRAPPER_PATH@@#$(_sed_escape_replacement "$(_unit_word "${RUN_WRAPPER_PATH}")")#g" \
         -e "s#@@NODE_BIN@@#$(_sed_escape_replacement "${NODE_BIN}")#g" \
-        -e "s#@@GETENT_BIN@@#$(_sed_escape_replacement "${GETENT_BIN}")#g" \
         -e "${_key_file_stage}" \
         "${_tmpl}" > "${_out}"
 }
 
-_render_template "${INSTALL_DIR}/deploy/clagentic-triage-run.template" "${RUN_WRAPPER_PATH}"
-chmod +x "${RUN_WRAPPER_PATH}"
-if [ "${SKIP_SYSTEMD}" != "1" ]; then
-    # Rendered after the bulk chown above, so re-own this one file too —
-    # otherwise it is left root-owned even though the rest of INSTALL_DIR
-    # belongs to RUN_USER:RUN_GROUP.
-    chown "${RUN_USER}:${RUN_GROUP}" "${RUN_WRAPPER_PATH}"
-fi
+_render_shell_template "${CODE_DIR}/deploy/clagentic-triage-run.template" "${RUN_WRAPPER_PATH}"
 
 if [ "${SKIP_SYSTEMD}" = "1" ]; then
     _log "skipping systemd unit install (CLAGENTIC_TRIAGE_SKIP_SYSTEMD=1)"
 else
-    _render_template "${INSTALL_DIR}/deploy/clagentic-triage.service.template" "${UNIT_PATH}"
+    _render_template "${CODE_DIR}/deploy/clagentic-triage.service.template" "${UNIT_PATH}"
+    _install_command
 
     _log "reloading systemd daemon..."
     systemctl daemon-reload
@@ -486,5 +503,5 @@ else
     fi
 fi
 
-echo "${REPO_SHA}" > "${INSTALL_DIR}/.installed-sha"
+echo "${REPO_SHA}" > "${_installed_sha_file}"
 _log "install complete — source_commit=${REPO_SHA}"

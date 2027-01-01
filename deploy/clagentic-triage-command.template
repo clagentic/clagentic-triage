@@ -6,8 +6,8 @@
 #
 # Runs the installed CLI as the service's user with its settings, so nobody needs
 # to open a key or the env file and every file written belongs to that user. Only
-# root and that user can run it. Nothing from the install directory runs before
-# the user is changed.
+# root and that user can run it. The program comes from the code folder and runs
+# in the data folder, after the user is changed.
 
 set -euo pipefail
 
@@ -15,6 +15,7 @@ PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 export PATH
 
 INSTALL_DIR=@@INSTALL_DIR@@
+CODE_DIR=@@CODE_DIR@@
 RUN_USER=@@RUN_USER@@
 RUN_GROUP=@@RUN_GROUP@@
 NODE_BIN=@@NODE_BIN@@
@@ -64,4 +65,4 @@ if [ "${EUID}" != "${run_uid}" ]; then
 fi
 
 cd "${INSTALL_DIR}"
-exec "${change_user[@]}" env -i "${settings[@]}" "${NODE_BIN}" src/cli.js "${args[@]}"
+exec "${change_user[@]}" env -i "${settings[@]}" "${NODE_BIN}" "${CODE_DIR}/src/cli.js" "${args[@]}"

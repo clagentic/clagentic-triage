@@ -2,7 +2,7 @@
 # clagentic-triage-run — run-wrapper TEMPLATE
 #
 # Rendered by deploy/install.sh into ${RUN_WRAPPER_PATH} (default:
-# ${INSTALL_DIR}/deploy/clagentic-triage-run) with @@PLACEHOLDER@@ tokens
+# ${CODE_DIR}/deploy/clagentic-triage-run) with @@PLACEHOLDER@@ tokens
 # substituted from env-driven install config. This file in the repo is a
 # template only — never commit a rendered copy with operator-specific paths.
 #
@@ -12,5 +12,5 @@
 
 set -euo pipefail
 
-cd "@@INSTALL_DIR@@"
-exec "@@NODE_BIN@@" src/cli.js watch
+cd @@INSTALL_DIR@@
+exec @@NODE_BIN@@ @@CODE_DIR@@/src/cli.js watch

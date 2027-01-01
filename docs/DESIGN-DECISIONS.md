@@ -1264,3 +1264,24 @@ path; it changes to the service's user before anything of triage runs.
   after the read on a thread that had no comment.
 - Issues closed in the meantime are not polled, so a later message there is not noticed.
 
+## DD-023: The program and the data of an installed service live in two folders
+
+**Decision:** The git checkout, `node_modules`, the npm cache, the record of the installed
+commit and the run wrapper live in `CLAGENTIC_TRIAGE_CODE_DIR`, which belongs to the
+installing user. `CLAGENTIC_TRIAGE_INSTALL_DIR` is the data folder and belongs to the
+service's user. The unit starts everything as the service's user.
+
+**Rationale:**
+- Each folder has one owner. The installer works with git, npm and templates in its own
+  folder, and the service writes in its own.
+- The program moved and the data stayed, because a config may name data by full path.
+- A first run clones afresh instead of moving the old checkout.
+- A missing user or group makes systemd refuse the start by itself, and the start limit
+  bounds the repeats, so the unit has no check of its own before the start.
+
+**Known limits:**
+- The folder check reads owner and mode bits, not access control lists.
+- The checkout is updated in place. A run that fails at the dependency step leaves the
+  running process alone, but the code folder then holds the new source without its
+  complete `node_modules` until a run completes.
+- Old program files stay in the data folder until they are deleted by hand.
