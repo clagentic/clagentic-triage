@@ -34,6 +34,7 @@ import { existsSync } from 'fs';
 import { dirname } from 'path';
 import { randomBytes } from 'crypto';
 import { resolveVocabulary, isStatusLabel } from './labels.js';
+import { ASSESSMENT_FAILED_REASON } from './assessment_retry.js';
 
 // ---------------------------------------------------------------------------
 // Error type
@@ -351,7 +352,9 @@ async function withQueueLock(filePath, fn, config = {}) {
  * @param {object} opts
  * @param {object} opts.event              - EnrichedEvent
  * @param {object} opts.assessment         - Assessment
- * @param {string} opts.queue_reason       - 'awaiting_approval' | 'low_confidence' | 'dispatch' | 'escalate'
+ * @param {string} opts.queue_reason       - 'awaiting_approval' | 'awaiting_info' | 'low_confidence' | 'dispatch' | 'escalate' | 'assessment_failed'
+ * @param {{attempts: number, next_at: string|null}|null} [opts.retry] - Retry record of an
+ *   'assessment_failed' item. Omitted from the record when null.
  * @param {Array|null} [opts.dispatch_results] - Per-dispatcher outcomes for 'dispatch'-class items
  * @param {string|null} [opts.reassessed_from] - Id of the earlier item this verdict re-assesses
  *   (a terminal item is never mutated; the link lives on the fresh item). Omitted from the record when null.
@@ -367,7 +370,7 @@ async function withQueueLock(filePath, fn, config = {}) {
  */
 export async function enqueue(config, {
   event, assessment, queue_reason, dispatch_results = null, reassessed_from = null, consumed_comment = null,
-  resolved_status = null, resolved_action = null, labels_applied_at = null,
+  resolved_status = null, resolved_action = null, labels_applied_at = null, retry = null,
 }) {
   const filePath = queuePath(config);
   const now = new Date().toISOString();
@@ -385,6 +388,7 @@ export async function enqueue(config, {
     ...(reassessed_from ? { reassessed_from } : {}),
     ...(consumed_comment ? { consumed_comment } : {}),
     ...(labels_applied_at ? { labels_applied_at } : {}),
+    ...(retry ? { retry } : {}),
   };
 
   // Append a single JSON line to the file.
@@ -524,6 +528,60 @@ export async function completeItem(config, id, {
       resolved_action: status === 'dispatched' ? resolved_action : null,
       dispatch_results,
       ...(labels_applied_at ? { labels_applied_at } : {}),
+    };
+
+    entries[index] = { raw: '', record: updated };
+    await writeEntries(filePath, entries);
+
+    return updated;
+  }, config);
+}
+
+/**
+ * Rewrite a pending 'assessment_failed' item with the outcome of a retry, under
+ * the queue lock: same record, same id, same place in the file. The retry record
+ * is dropped unless one is passed. With resolved_status 'executing' it becomes
+ * the intent record that completeItem later completes.
+ *
+ * @param {object} config
+ * @param {string} id
+ * @param {object} opts - as for enqueue
+ * @returns {Promise<object>} The updated item.
+ * @throws {QueueError} 'not_found' for an unknown id, 'already_resolved' when the
+ *   item is no longer pending with queue_reason 'assessment_failed'.
+ */
+export async function rewriteFailedItem(config, id, {
+  event, assessment, queue_reason, consumed_comment = null, resolved_status = null,
+  resolved_action = null, labels_applied_at = null, retry = null,
+}) {
+  const filePath = queuePath(config);
+  return withQueueLock(filePath, async () => {
+    const entries = await readEntries(filePath);
+
+    const index = entries.findIndex((e) => e.record !== null && e.record.id === id);
+    if (index === -1) {
+      throw new QueueError(`Queue item not found: ${id}`, 'not_found');
+    }
+
+    const { retry: _previous, ...item } = entries[index].record;
+    if (item.status !== 'pending' || item.queue_reason !== ASSESSMENT_FAILED_REASON) {
+      throw new QueueError(
+        `Queue item ${id} no longer waits for a retry (status: ${item.status})`,
+        'already_resolved',
+      );
+    }
+
+    const updated = {
+      ...item,
+      event,
+      assessment,
+      queue_reason,
+      status: resolved_status ?? 'pending',
+      resolved_at: resolved_status ? new Date().toISOString() : null,
+      resolved_action: resolved_status ? resolved_action : null,
+      ...(consumed_comment ? { consumed_comment } : {}),
+      ...(labels_applied_at ? { labels_applied_at } : {}),
+      ...(retry ? { retry } : {}),
     };
 
     entries[index] = { raw: '', record: updated };

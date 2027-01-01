@@ -12,6 +12,7 @@ import { fileURLToPath } from 'node:url';
 import { loadConfig, ConfigError } from './config/loader.js';
 import { listItems, readAll, resolveItem, markItem, getLifecycleState, QueueError } from './queue.js';
 import { runPipeline, processEvent, _applyLabels, _fetchThread } from './pipeline.js';
+import { ASSESSMENT_FAILED_REASON } from './assessment_retry.js';
 import { loadEnvFile, EnvFileError } from './env_file.js';
 import { startWebhookServer } from './webhooks/server.js';
 import { startStatusHookServer } from './status_hook.js';
@@ -153,6 +154,24 @@ function err(msg) {
 }
 
 /**
+ * The lines for an item whose model call failed: its fallback verdict and
+ * confidence are not a judgment, so the cause and the retry state stand in.
+ *
+ * @param {object} item
+ * @returns {string}
+ */
+function formatUnassessed(item) {
+  const cause = item.assessment?.assessment_failed;
+  const { attempts = '?', next_at = null } = item.retry ?? {};
+  let next = '';
+  if (item.status === 'pending') {
+    next = next_at === null ? ' limit reached, not retried' : ` next_try=${next_at}`;
+  }
+  return `  no assessment was made: ${cause?.code ?? '?'}: ${cause?.message ?? '?'}\n`
+    + `  attempts=${attempts}${next} reason=${item.queue_reason} status=${item.status}`;
+}
+
+/**
  * Format a single queue item as a human-readable summary line.
  *
  * @param {object} item
@@ -160,6 +179,9 @@ function err(msg) {
  */
 function formatItem(item) {
   const title = item.event?.title ?? item.event?.id ?? '(no title)';
+  if (item.queue_reason === ASSESSMENT_FAILED_REASON) {
+    return `[${item.id}] ${title}\n${formatUnassessed(item)}`;
+  }
   const verdict = item.assessment?.verdict ?? '(no verdict)';
   const confidence =
     typeof item.assessment?.confidence === 'number'
@@ -356,9 +378,10 @@ async function cmdWatch(flags, deps = {}) {
   const tick = async () => {
     try {
       const events = await adapter.list_events(config);
-      const { dispatched, queued, errors } = await runPipeline(config, events, adapter);
+      const { dispatched, queued, errors, assessment_failed } = await runPipeline(config, events, adapter);
       out(
-        `[clagentic-triage] cycle: dispatched=${dispatched.length} queued=${queued.length} errors=${errors.length}`,
+        `[clagentic-triage] cycle: dispatched=${dispatched.length} queued=${queued.length} errors=${errors.length} ` +
+        `assessment_failed=${assessment_failed.length}`,
       );
     } catch (e) {
       err(`[clagentic-triage] cycle error: ${e.message}`);
@@ -451,10 +474,11 @@ async function cmdRun(flags) {
   const adapter = await loadAdapter(config);
 
   const events = await adapter.list_events(config);
-  const { dispatched, queued, errors } = await runPipeline(config, events, adapter);
+  const { dispatched, queued, errors, assessment_failed } = await runPipeline(config, events, adapter);
 
   out(
-    `[clagentic-triage] run complete: dispatched=${dispatched.length} queued=${queued.length} errors=${errors.length}`,
+    `[clagentic-triage] run complete: dispatched=${dispatched.length} queued=${queued.length} errors=${errors.length} ` +
+    `assessment_failed=${assessment_failed.length}`,
   );
 
   // Lifecycle poll (T6 lr-d557, T10 lr-9e35) — see cmdWatch's tick for the
@@ -617,7 +641,15 @@ async function cmdRetriage(args, flags, deps = {}) {
   // the current thread, so it must never gate the fetch.
   const comments = await _fetchThread(config, { ...item.event, comment_count: undefined }, adapter);
 
-  const result = await processEvent(config, item.event, adapter, { comments, reassessedFrom: item.id });
+  // A failed call records nothing, so it cannot hide the older entry behind a fresh one.
+  const result = await processEvent(config, item.event, adapter, {
+    comments, reassessedFrom: item.id, queueFailure: false,
+  });
+  if (result.status === 'assessment_failed') {
+    const { code, message } = result.assessment.assessment_failed;
+    err(`clagentic-triage retriage: no assessment was made for ${item.id}: ${code}: ${message}; the item is unchanged`);
+    process.exit(1);
+  }
   if (result.status === 'error') {
     err(`clagentic-triage retriage: assessment failed for ${item.id}: ${result.error}`);
     process.exit(1);
@@ -813,7 +845,8 @@ Usage:
     Assess the item's issue or PR again with its current comments folded in
     and queue (or dispatch) the fresh verdict, which records this item's id.
     A pending item is marked superseded; an approved, rejected, overridden or
-    superseded item is left unchanged.
+    superseded item is left unchanged. When the model call fails nothing
+    changes and the command exits 1.
 
   clagentic-triage label <id> [--config <path>]
     Apply the item's stored suggested labels (trusted-axis filter and

@@ -258,16 +258,34 @@ ${schemaBlock}`;
 // ---------------------------------------------------------------------------
 
 /**
+ * The cause of a failed call, as it is stored and printed. Everything after the
+ * first ':' or '"' of an LlmError message is whatever the runner or the model
+ * sent back (stderr, response body, output), so only the head is kept.
+ *
+ * @param {LlmError} err
+ * @returns {{ code: string, message: string }}
+ */
+function _failureCause(err) {
+  return {
+    code: err.code ?? 'exit_nonzero',
+    message: redact(err.message.split(/[:"]/)[0].trim()).slice(0, 200),
+  };
+}
+
+/**
  * Build a degraded Assessment for use when the LLM call fails.
- * Routes the item to human review with an escalate verdict.
+ * Routes the item to human review with an escalate verdict. The
+ * assessment_failed marker tells it apart from a verdict the model gave.
  *
  * @param {string} reason
  * @param {string} eventId
  * @param {string} model
+ * @param {{ code: string, message: string }} cause
  * @returns {object}
  */
-function _degradedAssessment(reason, eventId, model) {
+function _degradedAssessment(reason, eventId, model, cause) {
   return {
+    assessment_failed: cause,
     verdict: 'escalate',
     confidence: 0,
     reasoning: reason,
@@ -291,8 +309,8 @@ function _degradedAssessment(reason, eventId, model) {
  * Assess an enriched event using the LLM.
  *
  * Returns an Assessment object. On recoverable LLM errors (parse_error,
- * missing_fields, timeout, exit_nonzero) returns a degraded Assessment
- * that routes to human review — does NOT throw.
+ * missing_fields, bad_response, timeout, exit_nonzero) returns a degraded
+ * Assessment marked assessment_failed — does NOT throw.
  *
  * Throws AssessorError only for configuration problems (e.g. missing
  * required config fields, claude CLI not found at spawn time).
@@ -333,7 +351,7 @@ export async function assess(config, enrichedEvent) {
         // exit_nonzero
         reason = `LLM call failed (${err.code ?? 'exit_nonzero'}) — routed to human review`;
       }
-      return _degradedAssessment(reason, eventId, resolvedModel);
+      return _degradedAssessment(reason, eventId, resolvedModel, _failureCause(err));
     }
 
     // Unexpected error type — check if it looks like the CLI wasn't found.
