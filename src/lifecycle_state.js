@@ -50,6 +50,17 @@ function _isObject(value) {
   return value !== null && typeof value === 'object' && !Array.isArray(value);
 }
 
+const _isTime = (value) => !Number.isNaN(Date.parse(value));
+
+function _isRetryEntry(entry) {
+  return (
+    _isObject(entry) &&
+    typeof entry.attempts === 'number' &&
+    _isTime(entry.next_at) &&
+    (entry.at === undefined || _isTime(entry.at))
+  );
+}
+
 function _parseRepos(text) {
   const parsed = JSON.parse(text);
   if (parsed?.version !== RECORD_VERSION || !_isObject(parsed.repos)) {
@@ -61,7 +72,9 @@ function _parseRepos(text) {
       !Number.isNaN(Date.parse(rec.since)) &&
       !Number.isNaN(Date.parse(rec.baseline)) &&
       _isObject(rec.done) &&
-      _isObject(rec.retry);
+      Object.values(rec.done).every((value) => typeof value === 'string') &&
+      _isObject(rec.retry) &&
+      Object.values(rec.retry).every(_isRetryEntry);
     if (!ok) {
       throw new Error(`malformed entry for repo ${repo}`);
     }
@@ -70,9 +83,9 @@ function _parseRepos(text) {
 }
 
 /**
- * Load the record. A missing file is an empty record. An unreadable or
- * malformed one is moved to another name, reported, and also read as empty; if
- * it cannot be moved it is left alone and nothing is written over it.
+ * Load the record. A missing file is an empty record. A malformed one is moved
+ * to another name, reported, and also read as empty. One that cannot be read,
+ * or cannot be moved, is left alone and nothing is written over it.
  *
  * @param {string|null} [filePath] - falsy keeps the record in memory only
  * @returns {Promise<{ path: string|null, repos: object, written: string|null }>}
@@ -82,12 +95,22 @@ export async function loadRecord(filePath) {
   if (!store.path) {
     return store;
   }
+  let text;
   try {
-    store.repos = _parseRepos(await readFile(store.path, 'utf8'));
+    text = await readFile(store.path, 'utf8');
   } catch (err) {
-    if (err.code === 'ENOENT') {
-      return store;
+    if (err.code !== 'ENOENT') {
+      console.error(
+        `[lifecycle] ERROR: state file ${store.path} could not be read (${err.message}); ` +
+        'leaving it, keeping the record in memory only',
+      );
+      store.path = null;
     }
+    return store;
+  }
+  try {
+    store.repos = _parseRepos(text);
+  } catch (err) {
     const kept = `${store.path}.corrupt-${Date.now()}`;
     try {
       await rename(store.path, kept);

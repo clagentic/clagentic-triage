@@ -435,6 +435,20 @@ function _baselineReleases(releases, recordFor) {
 }
 
 /**
+ * A merged PR that only succeeded on a retry has just set its issues back to
+ * awaiting release. Forget the releases published since its merge, so they are
+ * routed again after it.
+ */
+function _redoReleasesSince(rec, releases, mergedAt) {
+  const mergedMs = Date.parse(mergedAt);
+  for (const release of releases) {
+    if (_publishedMs(release) >= mergedMs) {
+      delete rec.done[itemKey(release)];
+    }
+  }
+}
+
+/**
  * Run one lifecycle poll cycle: route each merged PR and published release once,
  * and each open PR when it has changed, through `routeFn`.
  *
@@ -537,6 +551,9 @@ export async function runLifecycleCycle(config, adapter, routeFn, state) {
           state.seenOpenPrs.set(`${event.repo}#${event.number}`, event.metadata?.updated_at);
           delete rec.retry[key];
         } else {
+          if (event.type === 'pr' && rec.retry[key]) {
+            _redoReleasesSince(rec, releases.filter((r) => r.repo === event.repo), event.metadata?.merged_at);
+          }
           markDone(rec, key, _doneValue(event));
           result[event.type === 'release' ? 'releases' : 'merged_prs'] += 1;
         }

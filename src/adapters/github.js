@@ -1195,8 +1195,8 @@ export async function list_releases(config, repo) {
  * repo list) is exercised in exactly one place, matching `list_events`'s
  * existing contract.
  *
- * `since` bounds the merged PRs only. Releases and open PRs are always listed
- * in full; the caller decides which of them it has already acted on.
+ * `since` bounds the merged PRs only. Releases and open PRs are listed up to the
+ * 500-item cap; the caller decides which of them it has already acted on.
  *
  * @param {object} config
  * @param {string|((repo: string) => string|undefined)} [since] - ISO 8601

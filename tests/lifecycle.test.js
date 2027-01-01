@@ -559,7 +559,7 @@ function rawRelease(id, publishedAt, body) {
 
 /** Every merged PR N closes issue 1000+N. */
 function makeGitHub({ pulls = [], releases = [] } = {}) {
-  const github = { pulls, releases, asked: [], counts: {}, onClosingIssues: null };
+  const github = { pulls, releases, asked: [], counts: {}, labelled: [], onClosingIssues: null };
   const count = (kind) => { github.counts[kind] = (github.counts[kind] ?? 0) + 1; };
   const json = (body, status = 200, headers = {}) => new Response(JSON.stringify(body), { status, headers });
 
@@ -601,6 +601,9 @@ function makeGitHub({ pulls = [], releases = [] } = {}) {
         return json({ labels: [] });
       }
       count(method === 'PATCH' ? 'close' : pathname.endsWith('/comments') ? 'comment' : 'label');
+      if (method === 'POST' && pathname.endsWith('/labels')) {
+        github.labelled.push(...JSON.parse(init.body).labels);
+      }
       return json({});
     }
     throw new Error(`unexpected request: ${method} ${url}`);
@@ -735,13 +738,30 @@ describe('runLifecycleCycle — record of work done', () => {
     assert.equal((await readState()).retry['2'].attempts, 2);
   });
 
+  it('routes a release again after the retried merge it covers, so released stays last', async () => {
+    quiet();
+    mock.timers.enable({ apis: ['Date'], now: Date.now() });
+    const { github, cycle } = setup({ pulls: [rawPr(1, ago(2))], releases: [rawRelease(5, ago(1), 'Closes #1001')] });
+    github.onClosingIssues = () => [{ message: 'boom' }, 500];
+    const state = createLifecycleBackoffState();
+    await cycle(state);
+    assert.deepEqual(github.labelled, ['status/released']);
+
+    github.onClosingIssues = null;
+    later(61_000);
+    await cycle(state);
+
+    assert.deepEqual(github.labelled, ['status/released', 'status/awaiting-release', 'status/released']);
+  });
+
   it('AC6: routes a done release again once its notes name another issue', async () => {
     quiet();
-    const { github, cycle } = setup({ releases: [rawRelease(5, ago(1), 'Closes #42')] });
+    const published = ago(1);
+    const { github, cycle } = setup({ releases: [rawRelease(5, published, 'Closes #42')] });
     const state = createLifecycleBackoffState();
     await cycle(state);
 
-    github.releases = [rawRelease(5, ago(1), 'Closes #42\nFixes #43')];
+    github.releases = [rawRelease(5, published, 'Closes #42\nFixes #43')];
     const edited = await cycle(state);
     const after = await cycle(state);
 
@@ -789,7 +809,11 @@ describe('runLifecycleCycle — record of work done', () => {
     process.env.HOME = dir;
     delete process.env.CLAGENTIC_TRIAGE_ENV_FILE;
     t.after(() => {
-      process.env.HOME = HOME;
+      if (HOME === undefined) {
+        delete process.env.HOME;
+      } else {
+        process.env.HOME = HOME;
+      }
       if (CLAGENTIC_TRIAGE_ENV_FILE !== undefined) {
         process.env.CLAGENTIC_TRIAGE_ENV_FILE = CLAGENTIC_TRIAGE_ENV_FILE;
       }

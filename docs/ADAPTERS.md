@@ -98,8 +98,8 @@ read.
 **`list_lifecycle_events(config, since) -> { mergedPrs, releases, openPrs }`**
 
 The sweep's listing across every watched repo. `since` is a timestamp or a function
-`(repo) => timestamp`, and bounds the merged PRs only: releases and open PRs are listed in
-full, and `src/lifecycle.js` decides from its record which of them it has already done.
+`(repo) => timestamp`, and bounds the merged PRs only: releases and open PRs are listed up
+to the 500-item cap, and `src/lifecycle.js` decides from its record which of them it has already done.
 
 **`list_releases(config, repo) -> Event[]`**
 

@@ -462,9 +462,11 @@ async function cmdRun(flags) {
   // gets a fresh backoff state each invocation (no persistent process to
   // share it across cycles), but still benefits from runLifecycleCycle's
   // mid-cycle short-circuit on a rate-limit hit (lr-b3a052).
+  let lifecycleFailed = 0;
   if (typeof adapter.list_lifecycle_events === 'function') {
     const lifecycleBackoff = createLifecycleBackoffState();
     const result = await runLifecycleCycle(config, adapter, routeEvent, lifecycleBackoff);
+    lifecycleFailed = result.failed;
     out(
       `[clagentic-triage] lifecycle run: merged_prs=${result.merged_prs} releases=${result.releases} ` +
       `open_prs=${result.open_prs} already_done=${result.already_done} failed=${result.failed} ` +
@@ -487,7 +489,7 @@ async function cmdRun(flags) {
     err(`[clagentic-triage] stale needs-info check error: ${e.message}`);
   }
 
-  if (errors.length > 0) {
+  if (errors.length > 0 || lifecycleFailed > 0) {
     process.exit(1);
   }
 }
