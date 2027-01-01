@@ -779,7 +779,10 @@ describe('runLifecycleCycle — record of work done', () => {
 
   it('AC7: watch never runs two cycles at once, and one that threw is followed by the next', async (t) => {
     const configPath = join(dir, 'config.json');
-    await writeFile(configPath, JSON.stringify({ source: { adapter: 'github', repos: ['owner/repo'] } }));
+    await writeFile(configPath, JSON.stringify({
+      source: { adapter: 'github', repos: ['owner/repo'] },
+      lifecycle_state: stateFile(),
+    }));
     globalThis.fetch = async () => new Response('{}');
     // Keep the CLI away from this machine's own config, env file and state.
     const { HOME, CLAGENTIC_TRIAGE_ENV_FILE } = process.env;
@@ -817,7 +820,11 @@ describe('runLifecycleCycle — record of work done', () => {
       async list_issues_by_label() {
         return [];
       },
+      async list_lifecycle_events() {
+        return { mergedPrs: [], releases: [], openPrs: [] };
+      },
     };
+    quiet();
     const handlers = process.listeners('SIGINT');
 
     await main(['node', 'cli', 'watch', '--config', configPath, '--interval', '1'], {
@@ -835,6 +842,7 @@ describe('runLifecycleCycle — record of work done', () => {
     await flush();
     assert.equal(started, 3);
     assert.ok(lines.some((line) => line.includes('cycle error: cycle failed')));
+    assert.ok(lines.some((line) => line.includes('lifecycle cycle: merged_prs=0 releases=0 ')));
 
     for (const handler of process.listeners('SIGINT').filter((h) => !handlers.includes(h))) {
       handler();
