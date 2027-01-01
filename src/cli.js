@@ -8,9 +8,12 @@
  */
 
 import { argv } from 'node:process';
+import { readFile } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
 import { loadConfig, ConfigError } from './config/loader.js';
 import { listItems, readAll, resolveItem, markItem, getLifecycleState, QueueError } from './queue.js';
+import { replyToIssue } from './reply.js';
+import { parseDuration, waitingAtLeast, buildReview } from './review.js';
 import { runPipeline, processEvent, _applyLabels, _fetchThread } from './pipeline.js';
 import { ASSESSMENT_FAILED_REASON } from './assessment_retry.js';
 import { loadEnvFile, EnvFileError } from './env_file.js';
@@ -82,7 +85,7 @@ function _warnIfOverprivilegedWithWriteActions(scopeResult, config) {
 // ---------------------------------------------------------------------------
 
 /** Flags that never take a value, so they can stand before a positional. */
-const BARE_FLAGS = new Set(['dry-run']);
+const BARE_FLAGS = new Set(['dry-run', 'json']);
 
 /**
  * Parse process.argv into { command, args, flags }.
@@ -183,6 +186,10 @@ function formatUnassessed(item) {
  */
 function formatItem(item) {
   const title = item.event?.title ?? item.event?.id ?? '(no title)';
+  if (item.assessment?.not_assessed) {
+    const release = item.release_tag ? ` release=${item.release_tag}` : '';
+    return `[${item.id}] ${title}\n  no assessment was made; reason=${item.queue_reason}${release} status=${item.status}`;
+  }
   if (item.queue_reason === ASSESSMENT_FAILED_REASON) {
     return `[${item.id}] ${title}\n${formatUnassessed(item)}`;
   }
@@ -522,12 +529,27 @@ async function cmdRun(flags) {
   }
 }
 
-async function cmdReview(flags) {
+async function cmdReview(flags, deps = {}) {
+  const olderArg = flags.get('older-than');
+  const olderMs = olderArg === undefined ? null : parseDuration(olderArg);
+  if (olderArg !== undefined && olderMs === null) {
+    err('clagentic-triage review: --older-than takes a whole number with m, h or d, for example 90m or 2d');
+    process.exit(1);
+    return;
+  }
+
   const config = await getConfig(flags);
   const statusArg = flags.get('status');
   const statusFilter = typeof statusArg === 'string' ? [statusArg] : ['pending'];
 
-  const items = await listItems(config, { status: statusFilter });
+  const listed = await listItems(config, { status: statusFilter });
+  const items = olderMs === null ? listed : waitingAtLeast(listed, olderMs);
+
+  if (flags.has('json')) {
+    const report = await buildReview(config, items, () => (deps.loadAdapter ?? loadAdapter)(config));
+    out(JSON.stringify(report));
+    return;
+  }
 
   if (items.length === 0) {
     out(`No items with status: ${statusFilter.join(', ')}`);
@@ -747,6 +769,9 @@ async function cmdApprove(args, flags, deps = {}) {
   out(`Approved and dispatched: ${updated.id} (actions=${actionClasses.join(',') || '(none)'})`);
 }
 
+/** Classes override records and does not execute. */
+const NOT_CARRIED_OUT_BY_OVERRIDE = new Set(['respond', 'close', 'request_changes', 'approve']);
+
 async function cmdOverride(args, flags, deps = {}) {
   const id = args[0];
   const actionClass = flags.get('action');
@@ -802,6 +827,13 @@ async function cmdOverride(args, flags, deps = {}) {
     dispatch_results: dispatchResults,
   });
   out(`Overridden: ${updated.id} (action_class=${updated.resolved_action})`);
+  if (NOT_CARRIED_OUT_BY_OVERRIDE.has(actionClass)) {
+    const { repo = '<owner/repo>', number = '<number>' } = item?.event ?? {};
+    const answer = actionClass === 'respond'
+      ? `; to answer, use: clagentic-triage reply ${repo} ${number} --body-file <file>`
+      : '';
+    out(`override only records the decision: nothing was posted, closed or approved${answer}`);
+  }
 }
 
 async function cmdReject(args, flags) {
@@ -862,6 +894,48 @@ async function cmdReleaseNotice(args, flags, deps = {}) {
   }
 }
 
+/**
+ * Post a text on an issue as triage and take its waiting entries off the list.
+ */
+async function cmdReply(args, flags, deps = {}) {
+  const [repo, number] = args;
+  const bodyFile = flags.get('body-file');
+  // A mistyped --dry-run must not post.
+  const unknown = [...flags.keys()].filter((f) => !['config', 'env-file', 'dry-run', 'body-file'].includes(f));
+  if (!repo || !number || args.length > 2 || typeof bodyFile !== 'string' || unknown.length > 0) {
+    err('Usage: clagentic-triage reply <owner/repo> <number> --body-file <file> [--dry-run] [--config <path>]');
+    process.exit(1);
+    return;
+  }
+
+  const config = await getConfig(flags);
+  const adapter = await (deps.loadAdapter ?? loadAdapter)(config);
+  const result = await replyToIssue(config, adapter, {
+    repo,
+    number,
+    readText: () => _readBody(bodyFile, deps.stdin ?? process.stdin),
+    dryRun: flags.has('dry-run'),
+  });
+  for (const line of result.lines) {
+    (result.ok ? out : err)(line);
+  }
+  if (!result.ok) {
+    process.exit(1);
+  }
+}
+
+/** The text of --body-file; '-' is standard input. */
+async function _readBody(path, stdin) {
+  if (path !== '-') {
+    return readFile(path, 'utf8');
+  }
+  const chunks = [];
+  for await (const chunk of stdin) {
+    chunks.push(Buffer.from(chunk));
+  }
+  return Buffer.concat(chunks).toString('utf8');
+}
+
 function cmdHelp() {
   out(`clagentic-triage - LLM-powered triage agent
 
@@ -872,8 +946,17 @@ Usage:
   clagentic-triage run [--config <path>]
     Single poll pass. Exits 0 on success, 1 on error.
 
-  clagentic-triage review [--config <path>] [--status pending|approved|rejected|overridden]
-    List pending queue items (default: pending).
+  clagentic-triage review [--config <path>] [--status pending|approved|rejected|overridden|answered]
+                          [--older-than <duration>] [--json]
+    List pending queue items (default: pending). --older-than keeps those that
+    have waited at least that long (a whole number with m, h or d). --json prints
+    one JSON object, oldest first, with whether each issue is still open.
+
+  clagentic-triage reply <owner/repo> <number> --body-file <file> [--dry-run] [--config <path>]
+    Post the file's text, unchanged, on an issue of a watched repository and take
+    its waiting entries off the list. --body-file - reads standard input. A text
+    already posted is not posted again; no label is changed and nothing is
+    closed. --dry-run writes nothing and prints what would be done.
 
   clagentic-triage approve <id> [--config <path>]
     Approve a pending item. Rejects if any of its action classes are invalid
@@ -882,7 +965,9 @@ Usage:
     suggested labels (not gated by auto_label); a label failure warns only.
 
   clagentic-triage override <id> --action <class> [--config <path>]
-    Override the suggested action; also applies the suggested labels as approve does.
+    Record a decision other than the suggested action; also applies the suggested
+    labels as approve does. Only dispatch is executed: respond, close,
+    request_changes and approve post, close and approve nothing (answer with reply).
     <class>: respond, close, request_changes, dispatch, escalate, approve
     Valid classes for issues: ${validClassesForType('issue').join(', ')}
     Valid classes for PRs:    ${validClassesForType('pr').join(', ')}
@@ -970,7 +1055,7 @@ function resolveEnvFilePath(flags) {
  * paths can be driven through the real argument parser in tests.
  *
  * @param {string[]} [argvIn]
- * @param {{ loadAdapter?: (config: object) => Promise<object> }} [deps]
+ * @param {{ loadAdapter?: (config: object) => Promise<object>, stdin?: AsyncIterable<Buffer|string> }} [deps]
  */
 export async function main(argvIn = process.argv, deps = {}) {
   const { command, args, flags } = parseArgv(argvIn);
@@ -992,7 +1077,7 @@ export async function main(argvIn = process.argv, deps = {}) {
         break;
 
       case 'review':
-        await cmdReview(flags);
+        await cmdReview(flags, deps);
         break;
 
       case 'approve':
@@ -1009,6 +1094,10 @@ export async function main(argvIn = process.argv, deps = {}) {
 
       case 'retriage':
         await cmdRetriage(args, flags, deps);
+        break;
+
+      case 'reply':
+        await cmdReply(args, flags, deps);
         break;
 
       case 'label':

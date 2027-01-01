@@ -1469,6 +1469,37 @@ export async function list_comments(config, event) {
 }
 
 // ---------------------------------------------------------------------------
+// get_item
+// ---------------------------------------------------------------------------
+
+/**
+ * One issue or pull request of a repository.
+ *
+ * @param {object} config
+ * @param {{repo: string, number: number}} event
+ * @returns {Promise<object|null>} Normalized Event; null when there is none or it
+ *   has moved to another repository
+ */
+export async function get_item(config, event) {
+  const token = await _resolve_token(config);
+  const url = `${GITHUB_API}/repos/${event.repo}/issues/${event.number}`;
+  const res = await _api_fetch(url, { headers: _headers(token) });
+  if (res.status === 404 || res.status === 410) {
+    return null;
+  }
+  if (!res.ok) {
+    throw await _apiError(res, 'get_item');
+  }
+  const raw = await res.json();
+  // A transferred issue answers with a redirect, which fetch follows.
+  const home = `/repos/${event.repo}`.toLowerCase();
+  if (raw.repository_url && !raw.repository_url.toLowerCase().endsWith(home)) {
+    return null;
+  }
+  return _normalize(raw, event.repo);
+}
+
+// ---------------------------------------------------------------------------
 // close_item
 // ---------------------------------------------------------------------------
 

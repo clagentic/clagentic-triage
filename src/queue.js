@@ -373,9 +373,26 @@ export async function enqueue(config, {
   resolved_status = null, resolved_action = null, labels_applied_at = null, retry = null,
 }) {
   const filePath = queuePath(config);
+  const item = _newItem({
+    event, assessment, queue_reason, dispatch_results, reassessed_from, consumed_comment,
+    resolved_status, resolved_action, labels_applied_at, retry,
+  });
+
+  // Append a single JSON line to the file.
+  const line = JSON.stringify(item) + '\n';
+  await withQueueLock(filePath, () => writeFile(filePath, line, { flag: 'a', encoding: 'utf8' }), config);
+
+  return item;
+}
+
+/** A new record, as enqueue describes it. */
+function _newItem({
+  event, assessment, queue_reason, dispatch_results = null, reassessed_from = null, consumed_comment = null,
+  resolved_status = null, resolved_action = null, labels_applied_at = null, retry = null,
+}) {
   const now = new Date().toISOString();
 
-  const item = {
+  return {
     id: generateId(),
     queued_at: now,
     queue_reason,
@@ -390,12 +407,99 @@ export async function enqueue(config, {
     ...(labels_applied_at ? { labels_applied_at } : {}),
     ...(retry ? { retry } : {}),
   };
+}
 
-  // Append a single JSON line to the file.
-  const line = JSON.stringify(item) + '\n';
-  await withQueueLock(filePath, () => writeFile(filePath, line, { flag: 'a', encoding: 'utf8' }), config);
+/** The queue_reason of an issue a stable release left open (DD-022). */
+export const LEFT_OPEN_REASON = 'left_open_at_release';
 
-  return item;
+/** Stands where an assessment goes on a record no model call made. */
+function _noAssessment() {
+  return {
+    verdict: 'none',
+    confidence: 0,
+    reasoning: '',
+    suggested_action: { classes: [], body: null, dispatch_target: null, labels: [] },
+    not_assessed: true,
+  };
+}
+
+/**
+ * Record that an issue was answered (DD-022). Every pending entry of the issue
+ * becomes 'answered'. With none pending one 'answered' record is added, so the
+ * poll does not take the issue for a new one; repeating the call for the same
+ * comment then writes nothing.
+ *
+ * @param {object} config
+ * @param {object} opts
+ * @param {object} opts.event - the issue as a normalized Event
+ * @param {string} opts.comment_url - address of the comment that answers
+ * @param {{id: number|null, created_at: string|null}|null} [opts.consumed_comment] - last
+ *   comment in the thread before the answer
+ * @returns {Promise<string[]>} ids of the entries that were pending
+ */
+export async function answerIssue(config, { event, comment_url, consumed_comment = null }) {
+  const filePath = queuePath(config);
+  return withQueueLock(filePath, async () => {
+    const entries = await readEntries(filePath);
+    const ofIssue = entries.filter((e) => e.record?.event.id === event.id);
+    const pending = ofIssue.filter((e) => e.record.status === 'pending');
+    const newest = ofIssue.at(-1)?.record;
+
+    if (pending.length === 0 && newest?.status === 'answered' && newest.comment_url === comment_url) {
+      return [];
+    }
+
+    const answer = (record) => {
+      const { consumed_comment: _assessed, ...rest } = record;
+      return {
+        ...rest,
+        status: 'answered',
+        resolved_at: new Date().toISOString(),
+        resolved_action: 'respond',
+        comment_url,
+        ...(consumed_comment ? { consumed_comment } : {}),
+      };
+    };
+    for (const entry of pending) {
+      entry.record = answer(entry.record);
+    }
+    if (pending.length === 0) {
+      const assessment = newest?.assessment ?? _noAssessment();
+      entries.push({ raw: '', record: answer(_newItem({ event, assessment, queue_reason: 'answered' })) });
+    }
+    await writeEntries(filePath, entries);
+
+    return pending.map((e) => e.record.id);
+  }, config);
+}
+
+/**
+ * Add the pending entry of an issue a stable release left open, unless the issue
+ * has a pending entry already or one for this release exists.
+ *
+ * @param {object} config
+ * @param {object} opts
+ * @param {object} opts.event - the issue as a normalized Event
+ * @param {string} opts.release_tag
+ * @returns {Promise<object|null>} the new item, or null when none was needed
+ */
+export async function addLeftOpenItem(config, { event, release_tag }) {
+  const filePath = queuePath(config);
+  return withQueueLock(filePath, async () => {
+    const entries = await readEntries(filePath);
+    const known = entries.some((e) => e.record?.event.id === event.id
+      && (e.record.status === 'pending' || e.record.release_tag === release_tag));
+    if (known) {
+      return null;
+    }
+    const item = {
+      ..._newItem({ event, assessment: _noAssessment(), queue_reason: LEFT_OPEN_REASON }),
+      release_tag,
+    };
+    entries.push({ raw: '', record: item });
+    await writeEntries(filePath, entries);
+    return item;
+  }, config);
 }
 
 /**

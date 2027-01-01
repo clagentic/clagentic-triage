@@ -142,7 +142,7 @@ export function needsInfoLabel(config) {
  * @param {object} comment
  * @returns {boolean}
  */
-function _isNonBotComment(comment) {
+export function isPersonComment(comment) {
   const login = comment.user?.login ?? '';
   const type = comment.user?.type ?? '';
   return type !== 'Bot' && !login.endsWith('[bot]');
@@ -150,13 +150,13 @@ function _isNonBotComment(comment) {
 
 /**
  * True when any comment in a list_comments() result was authored by a bot
- * account, by the same signal as _isNonBotComment.
+ * account, by the same signal as isPersonComment.
  *
  * @param {object[]} comments
  * @returns {boolean}
  */
 export function hasBotComment(comments) {
-  return (comments ?? []).some((comment) => !_isNonBotComment(comment));
+  return (comments ?? []).some((comment) => !isPersonComment(comment));
 }
 
 /**
@@ -179,7 +179,7 @@ function _lastComment(comments) {
  * marker — see this module's docblock for why marker comparison is wrong.
  *
  * If the most recent comment in the thread is from a non-bot author (per
- * `_isNonBotComment`), that comment IS the qualifying reply — act on it,
+ * `isPersonComment`), that comment IS the qualifying reply — act on it,
  * regardless of its timestamp relative to when this queue entry was
  * created. If the last comment is the bot's own, or there are no comments
  * at all, there is nothing new to act on and the item falls through
@@ -252,10 +252,35 @@ function _isNewerThanMarker(comment, item) {
  */
 export function qualifyingReplyFrom(comments, item = null) {
   const last = _lastComment(comments);
-  if (last === null || !_isNonBotComment(last)) {
+  if (last === null || !isPersonComment(last)) {
     return null;
   }
   return _isNewerThanMarker(last, item) ? last : null;
+}
+
+/**
+ * True when any comment newer than what `item` has seen was written by a
+ * person: not an App or bot, and not the identity triage posts with. Used for an
+ * answered item, where every such comment counts and not only the last one.
+ *
+ * @param {object} config
+ * @param {object} adapter
+ * @param {object[]} comments - list_comments() result
+ * @param {object} item
+ * @returns {Promise<boolean>}
+ */
+export async function personWroteSince(config, adapter, comments, item) {
+  for (const comment of comments) {
+    if (!isPersonComment(comment) || !_isNewerThanMarker(comment, item)) {
+      continue;
+    }
+    // Under token auth the account triage posts with is of type User.
+    if (typeof adapter.is_own_comment === 'function' && (await adapter.is_own_comment(config, comment))) {
+      continue;
+    }
+    return true;
+  }
+  return false;
 }
 
 /**
