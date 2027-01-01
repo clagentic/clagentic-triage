@@ -35,6 +35,9 @@ export async function list_releases(config, repo) { }                 // returns
 export async function list_open_prs(config, repo) { }                  // returns open (unmerged) PR Event[]
 export async function list_issues_by_label(config, label) { }          // returns open issue Event[] carrying `label`
 export function is_repo_in_watch_scope(config, repo) { }               // returns boolean (no network call)
+export async function get_release_issues(config, release) { }          // returns { previous_tag, issues }
+export async function get_release_by_tag(config, repo, tag) { }        // returns release Event|null
+export async function is_own_comment(config, comment) { }              // returns boolean (optional)
 export function get_pr_closing_issues(config, event) { }               // returns { closingIssues, crossRepoRefs }
 
 // --- Webhook interface (required for inbound webhook server) ---
@@ -125,11 +128,31 @@ every repo `config.source` resolves to. Used by the stale needs-info auto-close 
 Pure, network-free membership check: does `repo` ("owner/repo") fall within the operator's
 configured watch scope (`config.source.repos` / `config.source.org`)? Mirrors the same
 scoping contract `_resolveRepos` uses internally for polling, factored out as a single-repo
-check for callers that only have one candidate repo to validate — notably
-`applyReleaseTransition` (`src/lifecycle.js`, DD-014), which must validate every
-`owner/repo#N` ref parsed out of publisher-controlled release-note text before acting on it,
-since that text is not operator-controlled configuration. Fails closed: `repos: ['*']` with
-no `source.org` set is out of scope for every repo.
+check for callers that only have one candidate repo to validate: `applyReleaseTransition`
+(`src/lifecycle.js`) and `release-notice`, which act only on a watched repository. Fails
+closed: `repos: ['*']` with no `source.org` set is out of scope for every repo.
+
+**`get_release_issues(config, release) -> { previous_tag, issues }`** (DD-021)
+
+The issues of a release: those of its own repository closed by a pull request merged
+between the release before it and this one. Each issue is
+`{ repo, number, url, state, state_reason, pulls }` with `state` `open`/`closed`.
+`previous_tag` is `null`, with no issues, when there is no earlier release. Every failed
+read throws; a rate limit throws with code `rate_limited`.
+
+**`get_release_by_tag(config, repo, tag) -> Event|null`**
+
+The published release of a tag, as `list_releases` normalizes it.
+
+**`is_own_comment(config, comment) -> boolean`** (optional)
+
+Whether a comment from `list_comments` was written by the identity the adapter posts
+with. The release notice counts its marker only in such a comment; without this method
+it counts the marker in any comment.
+
+**Error codes on writes.** `post_comment`, `list_comments`, `label_item`,
+`close_item_completed` and `get_item_labels` should raise `rate_limited` for a rate
+limit, and `gone` or `locked` when no later attempt can succeed.
 
 ### Webhook interface
 

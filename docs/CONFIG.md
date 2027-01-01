@@ -486,7 +486,7 @@ whichever backend the operator configured) and must not share a trust boundary.
 | `status_hooks.secret` | `""` | HMAC-SHA256 secret. Required when `enabled` is `true`. |
 | `status_hooks.bind` | `"127.0.0.1"` | Bind address. Expose externally via a reverse proxy. |
 | `status_hooks.path` | `"/status-hook"` | HTTP path the server listens on. |
-| `release_notify.comment_template` | `"Shipped in {version}: {task_url}"` | Comment body template. Placeholders: `{version}`, `{task_url}`, `{task_id}`, `{repo}`, `{number}`. |
+| `release_notify.comment_template` | `"Shipped in {version}: {task_url}"` | Comment body for a status-callback notice. Placeholders: `{version}`, `{task_url}`, `{task_id}`, `{repo}`, `{number}`. |
 | `task_index` | `".triage/task-index.jsonl"` | Path to the durable task_id -> origin side-index (`src/task_index.js`). |
 | `lifecycle_state` | `".triage/lifecycle-state.json"` | What the lifecycle sweep has already done, per repo (see below). `null` or `""` keeps it in memory only, so each restart is a first run. |
 
@@ -497,7 +497,7 @@ POST /status-hook
 X-Clagentic-Signature: sha256=<hmac-sha256 hex of the raw body, using status_hooks.secret>
 Content-Type: application/json
 
-{ "task_id": "lr-a68f", "dispatcher": "lore", "status": "shipped", "version": "0.9.0" }
+{ "task_id": "lr-a68f", "dispatcher": "lore", "status": "shipped", "version": "0.9.0", "prerelease": false }
 ```
 
 - `task_id` (required) — the id returned by the dispatcher's `create_task()`.
@@ -506,11 +506,54 @@ Content-Type: application/json
 - `status` (required) — only `"shipped"` is currently handled; other values are
   acknowledged (`200 { status: "ignored" }`) and otherwise no-op.
 - `version` (optional) — included in the rendered comment template.
+- `prerelease` (optional boolean) — `true` posts `release_notify.prerelease_template`
+  and applies `in-beta` instead of `released`; the callback has no release address, so a
+  link on `{release_url}` is written as its text. Without it, or `false`, the callback
+  posts `comment_template` and applies `released`. Any other type is `400`.
 
 An unknown `task_id` (never dispatched, or dispatched before the task-index existed)
 is acknowledged with `200 { status: "unknown_task_id" }` rather than an error.
 Repeated calls for the same `(task_id, version)` are idempotent — the comment is not
 re-posted and the `released` label is not re-applied.
+
+## What a release tells its issues
+
+When a release of a watched repository is published, triage comments on every issue of
+that repository which a pull request merged into the release closes (GitHub's closing
+references, as they stand at that time). Release notes are not read. See DD-021.
+
+- **The range.** A prerelease is compared with the release published before it, of any
+  kind; a stable release with the stable release published before it. Drafts never
+  count. Without an earlier release nothing is posted.
+- **Prerelease**: a comment, and `status/in-beta` as the only status label. The issue
+  is not closed, and one that carries `released` keeps it. With your own
+  `labels.status_values` lacking `in-beta` it gets the comment and no label. A later
+  merge for the issue sets `awaiting-release` again.
+- **Stable release**: a comment, `status/released` as the only status label, and the
+  issue is closed as completed if it is open. A closed issue is not reopened. An issue
+  closed as not planned gets nothing. Pull requests get nothing.
+- **Links added after the merge** count, except when the pull request's author, without
+  rights on the repository, edited its text after the merge; that pull request then
+  gives no issue.
+- **Nothing twice.** Each comment ends in a hidden marker naming the version. Only a
+  marker in a comment written by the identity triage posts with counts.
+- **By hand**: `clagentic-triage release-notice <owner/repo> <tag> [--dry-run]`.
+
+```json
+{
+  "release_notify": {
+    "prerelease_template": "The change for this issue is in the beta release [{version}]({release_url}), which you can try now. We will post here again when it is in a stable release.",
+    "release_template": "The change for this issue is released in [{version}]({release_url})."
+  }
+}
+```
+
+| Key | Default | Description |
+|---|---|---|
+| `release_notify.prerelease_template` | as above | Comment on an issue of a prerelease. Placeholders: `{version}` (the tag), `{release_url}`, `{repo}`, `{number}`. |
+| `release_notify.release_template` | as above | Comment on an issue of a stable release. Same placeholders. |
+
+Lines such as install instructions belong in the text of the template.
 
 ## Auto-transitions off PR events (T10, lr-9e35)
 
@@ -532,8 +575,8 @@ the `lifecycle_state` file, which survives restarts.
   a call and older merged PRs are not looked at, so issues from the repo's earlier
   history get no label. Webhook deliveries are not affected.
 - **After a stop**: everything merged since the record is routed.
-- **Edited release notes**: a release is routed again when the set of issues its
-  notes close changes.
+- **A release** is done once it is in the record; editing it routes nothing again.
+  One whose issues could not all be told is retried like any failed item.
 - **A closing link added by hand** to a merged PR more than a day after the merge
   is not picked up by the poll.
 - **A failed item** is logged with its number and retried after 1 minute, doubling
