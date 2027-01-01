@@ -1688,6 +1688,11 @@ const EVERY_CLASS = ['approve', 'respond', 'request_changes', 'close', 'dispatch
 const DOWN = { at: 0, status: 503 };
 const WAITS = [5, 10, 20, 40, 60, 60, 60, 60, 60, 60, 60];
 
+const LABELLED_VERDICT = {
+  ...DISPATCH_VERDICT,
+  suggested_action: { ...DISPATCH_VERDICT.suggested_action, labels: ['kind/bug'] },
+};
+
 const FAILED_ROWS = [
   {
     name: 'a retry that gets a verdict rewrites the one entry and drops the retry record (AC1)',
@@ -1724,6 +1729,18 @@ const FAILED_ROWS = [
     entry: { status: 'rejected', queue_reason: 'assessment_failed', verdict: 'escalate' },
   },
   {
+    name: 'a queued verdict for an entry resolved while the model is asked runs no hook and writes no label',
+    verdict: LABELLED_VERDICT, autoLabel: true, steps: [DOWN, { at: 6, resolve: 'rejected' }],
+    prompts: 2, hooks: [], labels: [], sameId: true,
+    entry: { status: 'rejected', queue_reason: 'assessment_failed', verdict: 'escalate' },
+  },
+  {
+    name: 'a queued verdict whose rewrite fails runs no hook, writes no label and leaves the entry',
+    verdict: LABELLED_VERDICT, autoLabel: true, steps: [DOWN, { at: 6, lock: true }],
+    prompts: 2, hooks: [], labels: [], unchanged: true, errors: [0, 1],
+    entry: { status: 'pending', queue_reason: 'assessment_failed', verdict: 'escalate' },
+  },
+  {
     name: 'a reply whose re-assessment failed gets its verdict on the retry, with the thread and marker (AC8)',
     seedAwaiting: true, verdict: NEEDS_INFO_VERDICT, steps: [DOWN, { at: 6 }], comments: [REPORTER],
     prompts: 2, hooks: ['false'], records: 2, lastPrompt: /v2\.3\.4/,
@@ -1746,9 +1763,15 @@ describe('runPipeline — failed model calls', () => {
         model: 'm',
         github_token: () => null,
         hooks: [{ module: RECORDING_HOOK, config: { file: hookLog } }],
+        auto_label: row.autoLabel ?? false,
+        label_auto_approve: ['kind'],
+        // The mocked clock stands still, so a held lock must fail at once.
+        queue_lock_timeout_ms: 0,
       });
       const posts = [];
+      const labels = [];
       const adapter = makeAdapter({
+        label_item: async (_c, _e, applied) => { labels.push(applied); },
         list_comments: async () => row.comments ?? [],
         post_comment: async () => { posts.push((await _readAll(config)).at(-1).status); },
       });
@@ -1764,16 +1787,21 @@ describe('runPipeline — failed model calls', () => {
         const failed = [];
         const queued = [];
         const waits = [];
+        const errors = [];
         let first = null;
         for (const step of row.steps) {
           t.mock.timers.setTime(T0 + step.at * 60_000);
           stub.status = step.status ?? 200;
           if ('verdict' in step) stub.verdict = step.verdict;
-          stub.onRequest = step.resolve
-            ? async () => { await _resolveItem(config, first.id, { action: step.resolve }); }
-            : null;
+          stub.onRequest = async () => {
+            if (step.resolve) await _resolveItem(config, first.id, { action: step.resolve });
+            // A live holder of the queue lock makes the rewrite time out.
+            if (step.lock) {
+              await _writeFile(`${queue}.lock`, JSON.stringify({ pid: process.pid, token: 'test-holder', acquired_at: new Date().toISOString() }));
+            }
+          };
           const out = await runPipeline(config, step.listed === false ? [] : [event], adapter);
-          assert.equal(out.errors.length, 0);
+          errors.push(out.errors.length);
           failed.push(out.assessment_failed.length);
           queued.push(out.queued.length);
           const newest = (await _readAll(config)).at(-1);
@@ -1786,6 +1814,8 @@ describe('runPipeline — failed model calls', () => {
         const records = await _readAll(config);
         const last = records.at(-1);
         assert.equal(records.length, row.records ?? 1);
+        assert.deepEqual(errors, row.errors ?? row.steps.map(() => 0));
+        if (row.labels) assert.deepEqual(labels, row.labels);
         assert.equal(stub.prompts.length, row.prompts);
         assert.deepEqual((await _readFile(hookLog, 'utf8')).split('\n').filter(Boolean), row.hooks);
         const got = { ...last, verdict: last.assessment.verdict, consumed: last.consumed_comment?.id };

@@ -15,7 +15,7 @@ import { enrich } from './enricher.js';
 import { assess } from './assessor.js';
 import { preFilter, noiseAssessment } from './assessors/pre_filter.js';
 import { route } from './router.js';
-import { enqueue, readAll, completeItem, rewriteFailedItem } from './queue.js';
+import { enqueue, readAll, completeItem, rewriteFailedItem, markItem } from './queue.js';
 import { ASSESSMENT_FAILED_REASON, nextRetry, isRetryDue } from './assessment_retry.js';
 import { dispatch } from './dispatchers/index.js';
 import { runHooks } from './hooks/index.js';
@@ -414,10 +414,19 @@ function _unjudged(eventId, status, fields = {}) {
   };
 }
 
-/** True while the item still waits for a retry, i.e. nobody has resolved it. */
-async function _awaitsRetry(config, id) {
-  const item = (await readAll(config)).find((i) => i.id === id);
-  return item?.status === 'pending' && item.queue_reason === ASSESSMENT_FAILED_REASON;
+/** Run the configured hooks; a hook failure is a warning, never fatal. */
+async function _runHooksSafely(config, event, assessment) {
+  try {
+    const hookResults = await runHooks(config, event, assessment);
+    for (const r of hookResults) {
+      if (r.error) {
+        console.warn(`[pipeline] hook "${r.name}" failed: ${r.error}`);
+      }
+    }
+  } catch (hookErr) {
+    // runHooks itself should never throw, but guard defensively.
+    console.warn(`[pipeline] runHooks threw unexpectedly: ${hookErr.message}`);
+  }
 }
 
 /**
@@ -431,8 +440,10 @@ async function _awaitsRetry(config, id) {
  * and the action leaves the event skipped (at-most-once: the action is never repeated).
  *
  * A failed model call gives status 'assessment_failed': nothing is executed or
- * labelled, and hooks run only when no retry is left. Status 'skipped' means the
- * retried item was resolved by someone else while the model was asked.
+ * labelled, and hooks run only when no retry is left. A retry rewrites its item
+ * before any hook, label or action: when the item was resolved by someone else the
+ * status is 'skipped', and when the write fails nothing is done and the item stays
+ * as it was.
  *
  * @param {object} config
  * @param {object} event    - Normalized Event from adapter
@@ -487,25 +498,11 @@ export async function processEvent(config, event, adapter, {
     }
     const retry = failed ? nextRetry((retryOf?.retry?.attempts ?? 0) + 1) : null;
 
-    // A person may have resolved the item while the model was asked: their decision stands.
-    if (retryOf && !(await _awaitsRetry(config, retryOf.id))) {
-      return _unjudged(eventId, 'skipped');
-    }
-
     // Stage 2.5: Run hooks (fire-and-forget; failures are warnings, never fatal).
-    // A failed call that will be tried again is not yet anything to tell them.
-    if (!failed || retry.next_at === null) {
-      try {
-        const hookResults = await runHooks(config, enrichedEvent, assessment);
-        for (const r of hookResults) {
-          if (r.error) {
-            console.warn(`[pipeline] hook "${r.name}" failed: ${r.error}`);
-          }
-        }
-      } catch (hookErr) {
-        // runHooks itself should never throw, but guard defensively.
-        console.warn(`[pipeline] runHooks threw unexpectedly: ${hookErr.message}`);
-      }
+    // A retry runs them only once its item is rewritten, and a failed call only
+    // when no retry is left.
+    if (!retryOf && !failed) {
+      await _runHooksSafely(config, enrichedEvent, assessment);
     }
 
     // A failed call never reaches the router: nothing executes, whatever auto_approve says.
@@ -523,6 +520,10 @@ export async function processEvent(config, event, adapter, {
           return _unjudged(eventId, 'skipped');
         }
         console.warn(`[pipeline] enqueue failed for event ${eventId}: ${queueErr.message}`);
+        return _unjudged(eventId, 'assessment_failed', { assessment, queue_reason: ASSESSMENT_FAILED_REASON });
+      }
+      if (retry.next_at === null) {
+        await _runHooksSafely(config, enrichedEvent, assessment);
       }
       return _unjudged(eventId, 'assessment_failed', { assessment, queue_reason: ASSESSMENT_FAILED_REASON });
     }
@@ -544,18 +545,22 @@ export async function processEvent(config, event, adapter, {
       // status/needs-info label additionally applies unconditionally for an
       // awaiting_info item, consistent with src/stale.js's existing use of
       // the same label for the same lifecycle state.
-      let labelsAppliedAt = null;
-      try {
-        if (await _applyLabels(config, event, assessment, adapter, 'queued')) {
-          labelsAppliedAt = new Date().toISOString();
+      const applyQueuedLabels = async () => {
+        let appliedAt = null;
+        try {
+          if (await _applyLabels(config, event, assessment, adapter, 'queued')) {
+            appliedAt = new Date().toISOString();
+          }
+          if (queue_reason === 'awaiting_info') {
+            await _applyNeedsInfoLabel(config, event, adapter);
+          }
+        } catch (labelErr) {
+          // Label failure on a queued item is non-fatal; log and continue.
+          console.warn(`[pipeline] label_item failed for event ${eventId}: ${labelErr.message}`);
         }
-        if (queue_reason === 'awaiting_info') {
-          await _applyNeedsInfoLabel(config, event, adapter);
-        }
-      } catch (labelErr) {
-        // Label failure on a queued item is non-fatal; log and continue.
-        console.warn(`[pipeline] label_item failed for event ${eventId}: ${labelErr.message}`);
-      }
+        return appliedAt;
+      };
+      const labelsAppliedAt = retryOf ? null : await applyQueuedLabels();
 
       try {
         await record({
@@ -573,6 +578,21 @@ export async function processEvent(config, event, adapter, {
         // Queue write failure is non-fatal; log and continue so the event is
         // still reflected in the returned result.
         console.warn(`[pipeline] enqueue failed for event ${eventId}: ${queueErr.message}`);
+        if (retryOf) {
+          return _unjudged(eventId, 'error', { error: `queue record write failed: ${queueErr.message}` });
+        }
+      }
+
+      if (retryOf) {
+        await _runHooksSafely(config, enrichedEvent, assessment);
+        const appliedAt = await applyQueuedLabels();
+        if (appliedAt !== null) {
+          try {
+            await markItem(config, retryOf.id, { labels_applied_at: appliedAt });
+          } catch (queueErr) {
+            console.warn(`[pipeline] could not mark labels on ${retryOf.id} for event ${eventId}: ${queueErr.message}`);
+          }
+        }
       }
 
       return {
@@ -610,7 +630,14 @@ export async function processEvent(config, event, adapter, {
       if (queueErr.code === 'already_resolved') {
         return _unjudged(eventId, 'skipped');
       }
+      if (retryOf) {
+        console.warn(`[pipeline] enqueue failed for event ${eventId}: ${queueErr.message}`);
+      }
       throw new Error(`queue record write failed before the action ran; no action executed: ${queueErr.message}`);
+    }
+
+    if (retryOf) {
+      await _runHooksSafely(config, enrichedEvent, assessment);
     }
 
     // Pass enrichedEvent so dispatchers receive the full context block.

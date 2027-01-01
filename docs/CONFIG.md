@@ -332,7 +332,9 @@ for the dispatcher interface contract.
 
 Hooks are lightweight callbacks that fire after every assessment, regardless of the
 verdict. A failed model call that will be retried is not an assessment: hooks run for it
-only when the last attempt has failed. They run before the pending queue is written. Hook failures are logged as
+only when the last attempt has failed. They run before the pending queue is written,
+except on a retry: there the queue entry is rewritten first, and hooks run only if that
+write succeeded. Hook failures are logged as
 warnings — they never affect the pipeline outcome.
 
 ```json
