@@ -158,6 +158,11 @@ Default: `0.7`. Verdicts with confidence below this value are always routed to
 the HITL pending queue, regardless of `auto_approve` configuration. This gate
 cannot be bypassed by `auto_approve`.
 
+A failed model call is not a low-confidence verdict. It is queued as
+`assessment_failed` and assessed again by later polls; the waits and the attempt
+limit are fixed, with no config key. See
+[ARCHITECTURE.md](ARCHITECTURE.md#failed-model-calls).
+
 ### `queue_lock_timeout_ms` and `queue_lock_stale_ms`
 
 Every write to the pending queue file (`pending_queue`) is serialised across
@@ -326,7 +331,10 @@ for the dispatcher interface contract.
 ## Hooks
 
 Hooks are lightweight callbacks that fire after every assessment, regardless of the
-verdict. They run before the pending queue is written. Hook failures are logged as
+verdict. A failed model call that will be retried is not an assessment: hooks run for it
+only when the last attempt has failed. They run before the pending queue is written,
+except on a retry: there the queue entry is rewritten first, and hooks run only if that
+write succeeded. Hook failures are logged as
 warnings — they never affect the pipeline outcome.
 
 ```json

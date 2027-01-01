@@ -11,7 +11,7 @@
 
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp, writeFile } from 'node:fs/promises';
+import { mkdtemp, readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { execFile } from 'node:child_process';
@@ -375,6 +375,60 @@ describe('CLI retriage verb', () => {
       }
     });
   }
+});
+
+// A failed model call through the CLI: retriage records nothing, review says no
+// assessment was made.
+describe('CLI on a failed model call', () => {
+  it('retriage exits 1 with the cause and leaves the queue file unchanged (AC7)', async () => {
+    const { config, configPath, queue } = await setup();
+    const item = await seedItem(config, 'pending');
+    const before = await readFile(queue, 'utf8');
+    const { adapter, calls } = stubAdapter();
+    const origExit = process.exit;
+    let code = null;
+    process.exit = (c) => { code = c; throw new ExitSignal(`exit ${c}`); };
+    const errs = [];
+    const origErr = process.stderr.write;
+    process.stderr.write = (s) => { errs.push(String(s)); return true; };
+    try {
+      await main(['node', 'cli.js', 'retriage', item.id, '--config', configPath], { loadAdapter: async () => adapter });
+    } catch (e) {
+      if (!(e instanceof ExitSignal)) throw e;
+    } finally {
+      process.exit = origExit;
+      process.stderr.write = origErr;
+    }
+
+    assert.equal(code, 1);
+    assert.match(errs.join(''), /no assessment was made .*exit_nonzero: openai-compatible fetch failed/);
+    assert.deepEqual(calls, []);
+    assert.equal(await readFile(queue, 'utf8'), before);
+  });
+
+  it('review tells failed entries from verdicts and prints an old one as before (AC9)', async () => {
+    const { config, configPath } = await setup();
+    const failed = { ...assessment([], ['escalate']), verdict: 'escalate', confidence: 0, assessment_failed: { code: 'timeout', message: 'LLM call timed out' } };
+    const next_at = '2026-06-01T00:05:00.000Z';
+    await enqueue(config, { event: EVENT, assessment: failed, queue_reason: 'assessment_failed', retry: { attempts: 1, next_at } });
+    await enqueue(config, { event: EVENT, assessment: failed, queue_reason: 'assessment_failed', retry: { attempts: 12, next_at: null } });
+    await enqueue(config, { event: EVENT, assessment: assessment([], ['escalate']), queue_reason: 'low_confidence' });
+
+    const lines = [];
+    const origOut = process.stdout.write;
+    process.stdout.write = (s) => { lines.push(String(s)); return true; };
+    try {
+      await main(['node', 'cli.js', 'review', '--config', configPath]);
+    } finally {
+      process.stdout.write = origOut;
+    }
+
+    const [, retried, limit, old] = lines;
+    assert.match(retried, /no assessment was made: timeout: LLM call timed out\n {2}attempts=1 next_try=2026-06-01T00:05:00\.000Z /);
+    assert.match(limit, /no assessment was made: .*\n {2}attempts=12 limit reached/);
+    assert.doesNotMatch(retried + limit, /verdict=|confidence=/);
+    assert.match(old, /\n {2}verdict=accept confidence=0\.90 reason=low_confidence status=pending\n$/);
+  });
 });
 
 const ENV_VAR_BAD = 'CLAGENTIC_TRIAGE_CONFIDENCE_THRESHOLD';

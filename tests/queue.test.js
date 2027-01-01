@@ -14,7 +14,7 @@ import { tmpdir } from 'os';
 import { randomBytes } from 'crypto';
 import { spawn } from 'child_process';
 
-import { enqueue, readAll, listItems, resolveItem, markItem, completeItem, getLifecycleState, QueueError } from '../src/queue.js';
+import { enqueue, readAll, listItems, resolveItem, markItem, completeItem, rewriteFailedItem, getLifecycleState, QueueError } from '../src/queue.js';
 
 const WRITER = join(dirname(fileURLToPath(import.meta.url)), 'fixtures', 'queue-writer.mjs');
 
@@ -591,6 +591,30 @@ describe('completeItem', () => {
     assert.equal(lines[0], garbage);
     assert.equal(JSON.parse(lines[1]).status, 'dispatched');
   });
+});
+
+describe('rewriteFailedItem refusals', () => {
+  const rows = [
+    ['an unknown id', {}, 'nope', 'not_found'],
+    ['a pending item with another queue_reason', { queue_reason: 'low_confidence' }, null, 'already_resolved'],
+    ['a failed item a person resolved', { queue_reason: 'assessment_failed', resolve: 'rejected' }, null, 'already_resolved'],
+  ];
+
+  for (const [name, seed, id, code] of rows) {
+    test(`refuses ${name} and writes nothing`, async () => {
+      const config = makeConfig(tmpQueuePath());
+      const item = await enqueue(config, {
+        event: makeEvent(), assessment: makeAssessment(), queue_reason: seed.queue_reason ?? 'assessment_failed',
+      });
+      if (seed.resolve) await resolveItem(config, item.id, { action: seed.resolve });
+      const before = await readFile(config.pending_queue, 'utf8');
+      await assert.rejects(
+        () => rewriteFailedItem(config, id ?? item.id, { event: item.event, assessment: item.assessment, queue_reason: 'awaiting_approval' }),
+        (err) => err instanceof QueueError && err.code === code,
+      );
+      assert.equal(await readFile(config.pending_queue, 'utf8'), before);
+    });
+  }
 });
 
 // ---------------------------------------------------------------------------

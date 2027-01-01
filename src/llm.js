@@ -263,7 +263,7 @@ async function _runAnthropicApi(prompt, model, timeoutMs, config) {
 
   if (!apiKey) {
     throw new LlmError(
-      `anthropic-api runner: API key not configured. Set the env var named by runner_api_key_env (default: ANTHROPIC_API_KEY).`,
+      `anthropic-api runner has no API key configured; set the env var named by runner_api_key_env (default ANTHROPIC_API_KEY).`,
       'exit_nonzero',
     );
   }
@@ -492,6 +492,10 @@ async function _runClagenticRouter(prompt, model, timeoutMs, config) {
  * @throws {LlmError}
  */
 function _validatePayload(payload) {
+  if (payload === null || typeof payload !== 'object') {
+    throw new LlmError('LLM response is not a JSON object', 'bad_response');
+  }
+
   for (const field of REQUIRED_FIELDS) {
     if (!(field in payload) || payload[field] === undefined || payload[field] === null) {
       throw new LlmError(

@@ -1164,3 +1164,26 @@ holds `since` where it is, and stays in the log until it is fixed.
 **What this does NOT change:** which label a merge or a release sets, the in-memory skip of
 unchanged open PRs, and the webhook and status-hook paths.
 
+---
+
+## DD-020: A failed model call is retried; it is not a verdict
+
+**Decision:** An assessment made from a failed call carries `assessment_failed`. It is queued with
+`queue_reason: 'assessment_failed'`, assessed again by later polls in the same queue entry, and
+left to a person after 12 attempts (5 minutes, doubling to 60). See
+[ARCHITECTURE.md](ARCHITECTURE.md#failed-model-calls).
+
+**Rationale:**
+- One unreachable model parked an item as if a person had to judge it, and nobody asked the model
+  again when it answered.
+- The fallback keeps verdict `escalate`, confidence 0 and its classes, so a reader that does not
+  know the marker treats it as before.
+- The entry is rewritten rather than superseded, so one item stays one entry under one id.
+- The stored cause is the fixed head of the error message. The rest is whatever the runner or the
+  model sent back, which may hold credentials or headers.
+
+**Trade-offs:** the stored cause does not carry the runner's own error output. An item whose issue
+is no longer listed keeps waiting. A retry happens only on the poll path.
+
+**What this does NOT change:** entries queued before this marker are never retried (use
+`retriage`), and `approve`, `override` and `reject` behave as before.

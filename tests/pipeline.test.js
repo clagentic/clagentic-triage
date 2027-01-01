@@ -1671,3 +1671,197 @@ describe('processEvent — a successful dispatch applies status/accepted', () =>
     });
   }
 });
+
+// ---------------------------------------------------------------------------
+// runPipeline — a failed model call is retried, not parked as a verdict
+//
+// Real runPipeline and queue file, local model stub, mocked clock. Each step is
+// one poll `at` that many minutes, with the model answering `status`.
+// ---------------------------------------------------------------------------
+
+import { readFile as _readFile } from 'node:fs/promises';
+import { listItems as _listItems } from '../src/queue.js';
+
+const RECORDING_HOOK = _fileURLToPath(new URL('./fixtures/recording-hook.js', import.meta.url));
+const T0 = Date.parse('2026-06-01T00:00:00Z');
+const EVERY_CLASS = ['approve', 'respond', 'request_changes', 'close', 'dispatch', 'escalate'];
+const DOWN = { at: 0, status: 503 };
+const WAITS = [5, 10, 20, 40, 60, 60, 60, 60, 60, 60, 60];
+
+const LABELLED_VERDICT = {
+  ...DISPATCH_VERDICT,
+  suggested_action: { ...DISPATCH_VERDICT.suggested_action, labels: ['kind/bug'] },
+};
+
+const FAILED_ROWS = [
+  {
+    name: 'a retry that gets a verdict rewrites the one entry and drops the retry record (AC1)',
+    steps: [DOWN, { at: 6 }], prompts: 2, hooks: ['false'], failed: [1, 0], queued: [0, 1],
+    entry: { queue_reason: 'awaiting_approval', status: 'pending', retry: undefined, verdict: 'accept' }, sameId: true,
+  },
+  {
+    name: 'an entry not yet due, or whose event is not listed, is left alone (AC2)',
+    steps: [DOWN, { at: 4 }, { at: 6, listed: false }], prompts: 1, hooks: [], failed: [1, 0, 0],
+    entry: { queue_reason: 'assessment_failed', status: 'pending', verdict: 'escalate' }, unchanged: true,
+  },
+  {
+    name: 'an unreachable model is asked 12 times with growing waits, then the entry stays for a person (AC3)',
+    steps: Array.from({ length: 15 }, (_, i) => ({ at: i * 61, status: 503 })), prompts: 12, hooks: ['true'], waits: WAITS,
+    entry: { queue_reason: 'assessment_failed', status: 'pending', retry: { attempts: 12, next_at: null }, verdict: 'escalate' },
+    cause: { code: 'exit_nonzero', message: 'openai-compatible returned HTTP 503' }, sameId: true,
+  },
+  {
+    name: 'a model answer that is not an object is a failed call like any other',
+    steps: [{ at: 0, verdict: null }], prompts: 1, hooks: [],
+    entry: { queue_reason: 'assessment_failed', status: 'pending' },
+    cause: { code: 'bad_response', message: 'LLM response is not a JSON object' },
+  },
+  {
+    name: 'nothing is posted for a failed call; the retry records its intent, then executes once on the same entry (AC5)',
+    autoApprove: EVERY_CLASS, verdict: DISPATCH_VERDICT, steps: [DOWN, { at: 6 }, { at: 120 }],
+    prompts: 2, hooks: ['false'], posts: ['executing'], sameId: true,
+    entry: { status: 'dispatched', retry: undefined, verdict: 'accept' },
+  },
+  {
+    name: 'a person resolving the entry while the model is asked keeps their resolution (AC6)',
+    autoApprove: EVERY_CLASS, verdict: DISPATCH_VERDICT, steps: [DOWN, { at: 6, resolve: 'rejected' }],
+    prompts: 2, hooks: [], posts: [], sameId: true,
+    entry: { status: 'rejected', queue_reason: 'assessment_failed', verdict: 'escalate' },
+  },
+  {
+    name: 'a queued verdict for an entry resolved while the model is asked runs no hook and writes no label',
+    verdict: LABELLED_VERDICT, autoLabel: true, steps: [DOWN, { at: 6, resolve: 'rejected' }],
+    prompts: 2, hooks: [], labels: [], sameId: true,
+    entry: { status: 'rejected', queue_reason: 'assessment_failed', verdict: 'escalate' },
+  },
+  {
+    name: 'a queued verdict whose rewrite fails runs no hook, writes no label and leaves the entry',
+    verdict: LABELLED_VERDICT, autoLabel: true, steps: [DOWN, { at: 6, lock: true }],
+    prompts: 2, hooks: [], labels: [], unchanged: true, errors: [0, 1],
+    entry: { status: 'pending', queue_reason: 'assessment_failed', verdict: 'escalate' },
+  },
+  {
+    name: 'a reply whose re-assessment failed gets its verdict on the retry, with the thread and marker (AC8)',
+    seedAwaiting: true, verdict: NEEDS_INFO_VERDICT, steps: [DOWN, { at: 6 }], comments: [REPORTER],
+    prompts: 2, hooks: ['false'], records: 2, lastPrompt: /v2\.3\.4/,
+    entry: { queue_reason: 'awaiting_info', status: 'pending', verdict: 'needs_changes', consumed: 101 },
+  },
+];
+
+describe('runPipeline — failed model calls', () => {
+  for (const row of FAILED_ROWS) {
+    it(row.name, async (t) => {
+      t.mock.timers.enable({ apis: ['Date'], now: T0 });
+      const stub = await startLlmStub(row.verdict ?? DISPATCH_VERDICT);
+      const queue = _tmpQueuePath();
+      const hookLog = `${queue}.hooks`;
+      const config = makeConfig({
+        auto_approve: row.autoApprove ?? [],
+        pending_queue: queue,
+        runner: 'openai-compatible',
+        runner_url: stub.url,
+        model: 'm',
+        github_token: () => null,
+        hooks: [{ module: RECORDING_HOOK, config: { file: hookLog } }],
+        auto_label: row.autoLabel ?? false,
+        label_auto_approve: ['kind'],
+        // The mocked clock stands still, so a held lock must fail at once.
+        queue_lock_timeout_ms: 0,
+      });
+      const posts = [];
+      const labels = [];
+      const adapter = makeAdapter({
+        label_item: async (_c, _e, applied) => { labels.push(applied); },
+        list_comments: async () => row.comments ?? [],
+        post_comment: async () => { posts.push((await _readAll(config)).at(-1).status); },
+      });
+      const event = makeEvent({ comment_count: row.comments?.length ?? 0 });
+      const warn = console.warn;
+      console.warn = () => {};
+      try {
+        await _mkdir(_dirname(queue), { recursive: true });
+        await _writeFile(hookLog, '');
+        if (row.seedAwaiting) {
+          await _enqueue(config, { event, assessment: makeAssessment({ verdict: 'needs_changes' }), queue_reason: 'awaiting_info' });
+        }
+        const failed = [];
+        const queued = [];
+        const waits = [];
+        const errors = [];
+        let first = null;
+        for (const step of row.steps) {
+          t.mock.timers.setTime(T0 + step.at * 60_000);
+          stub.status = step.status ?? 200;
+          if ('verdict' in step) stub.verdict = step.verdict;
+          stub.onRequest = async () => {
+            if (step.resolve) await _resolveItem(config, first.id, { action: step.resolve });
+            // A live holder of the queue lock makes the rewrite time out.
+            if (step.lock) {
+              await _writeFile(`${queue}.lock`, JSON.stringify({ pid: process.pid, token: 'test-holder', acquired_at: new Date().toISOString() }));
+            }
+          };
+          const out = await runPipeline(config, step.listed === false ? [] : [event], adapter);
+          errors.push(out.errors.length);
+          failed.push(out.assessment_failed.length);
+          queued.push(out.queued.length);
+          const newest = (await _readAll(config)).at(-1);
+          first ??= newest;
+          if (out.assessment_failed.length && newest.retry.next_at) {
+            waits.push((Date.parse(newest.retry.next_at) - Date.now()) / 60_000);
+          }
+        }
+
+        const records = await _readAll(config);
+        const last = records.at(-1);
+        assert.equal(records.length, row.records ?? 1);
+        assert.deepEqual(errors, row.errors ?? row.steps.map(() => 0));
+        if (row.labels) assert.deepEqual(labels, row.labels);
+        assert.equal(stub.prompts.length, row.prompts);
+        assert.deepEqual((await _readFile(hookLog, 'utf8')).split('\n').filter(Boolean), row.hooks);
+        const got = { ...last, verdict: last.assessment.verdict, consumed: last.consumed_comment?.id };
+        for (const [key, want] of Object.entries(row.entry)) assert.deepEqual(got[key], want, key);
+        if (row.sameId) assert.equal(last.id, first.id);
+        if (row.unchanged) assert.deepEqual(last, first);
+        if (row.failed) assert.deepEqual(failed, row.failed);
+        if (row.queued) assert.deepEqual(queued, row.queued);
+        if (row.waits) assert.deepEqual(waits, row.waits);
+        if (row.cause) assert.deepEqual(last.assessment.assessment_failed, row.cause);
+        if (row.posts) assert.deepEqual(posts, row.posts);
+        if (row.lastPrompt) assert.match(stub.prompts.at(-1), row.lastPrompt);
+        assert.doesNotMatch(await _readFile(queue, 'utf8'), /hidden-/, 'no response header or body (AC10)');
+      } finally {
+        console.warn = warn;
+        await stub.close();
+      }
+    });
+  }
+
+  it('leaves escalations, low confidence and entries from before the marker byte for byte (AC4)', async (t) => {
+    t.mock.timers.enable({ apis: ['Date'], now: T0 });
+    const stub = await startLlmStub(DISPATCH_VERDICT);
+    const config = makeConfig({
+      pending_queue: _tmpQueuePath(), runner: 'openai-compatible', runner_url: stub.url, model: 'm', github_token: () => null,
+    });
+    try {
+      const seeds = [
+        ['escalate', makeAssessment({ verdict: 'escalate' })],
+        ['low_confidence', makeAssessment({ confidence: 0.2 })],
+        ['low_confidence', makeAssessment({ verdict: 'escalate', confidence: 0, reasoning: 'LLM call failed (exit_nonzero) — routed to human review' })],
+      ];
+      const events = seeds.map((_, i) => makeEvent({ id: `owner/repo#${i + 1}`, number: i + 1 }));
+      for (const [i, [queue_reason, assessment]] of seeds.entries()) {
+        await _enqueue(config, { event: events[i], assessment, queue_reason });
+      }
+      const before = await _readFile(config.pending_queue, 'utf8');
+      for (const at of [6, 600]) {
+        t.mock.timers.setTime(T0 + at * 60_000);
+        await runPipeline(config, events, makeAdapter());
+      }
+      assert.equal(stub.prompts.length, 0);
+      assert.equal(await _readFile(config.pending_queue, 'utf8'), before);
+      assert.equal((await _listItems(config)).length, 3);
+    } finally {
+      await stub.close();
+    }
+  });
+});
