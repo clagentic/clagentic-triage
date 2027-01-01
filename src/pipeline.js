@@ -783,6 +783,13 @@ function _isReplyCheckableTerminal(item, event) {
 const _quietAnswered = new Map();
 
 /**
+ * The source stamps by the whole second, so a look counts only when updated_at
+ * is this far back: later comments cannot carry it any more, also when the two
+ * clocks differ a little.
+ */
+const SETTLED_AFTER_MS = 30_000;
+
+/**
  * True when the comments of an answered issue are worth asking for: it was
  * updated after the answer, and not only as far as already looked at.
  */
@@ -952,12 +959,13 @@ export async function runPipeline(config, events, adapter) {
         continue;
       }
       try {
+        const lookedAt = Date.now();
         const comments = await adapter.list_comments(config, event);
         const replied = answered
           ? await personWroteSince(config, adapter, comments, latest)
           : qualifyingReplyFrom(comments, latest) !== null;
         if (!replied) {
-          if (answered) {
+          if (answered && lookedAt - Date.parse(event.metadata?.updated_at) >= SETTLED_AFTER_MS) {
             _quietAnswered.set(latest.id, event.metadata?.updated_at);
           }
           continue;

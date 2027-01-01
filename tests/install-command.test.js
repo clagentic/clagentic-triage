@@ -18,12 +18,12 @@ import { fileURLToPath } from 'node:url';
 
 const DEPLOY = join(dirname(fileURLToPath(import.meta.url)), '..', 'deploy');
 const COMMAND = 'clagentic-triage';
-const lookup = (flag, name) => Number(spawnSync('id', [flag, name], { encoding: 'utf8' }).stdout.trim() || NaN);
-const SERVICE = { user: 'nobody', uid: lookup('-u', 'nobody'), gid: lookup('-g', 'nobody') };
-const group = spawnSync('id', ['-gn', SERVICE.user], { encoding: 'utf8' }).stdout.trim();
-const skip = process.getuid?.() !== 0 || Number.isNaN(SERVICE.uid)
-  ? 'needs root and the user nobody to change the user'
-  : false;
+// Only root goes on to ask `id`, and a missing command or user reads as empty.
+const asRoot = process.getuid?.() === 0;
+const id = (flag) => (asRoot && spawnSync('id', [flag, 'nobody'], { encoding: 'utf8' }).stdout?.trim()) || '';
+const SERVICE = { user: 'nobody', uid: Number(id('-u') || NaN), gid: Number(id('-g') || NaN) };
+const group = id('-gn');
+const skip = Number.isNaN(SERVICE.uid) ? 'needs root and the user nobody to change the user' : false;
 
 const STAND_IN = `#!/bin/bash
 echo "uid=$(id -u)"

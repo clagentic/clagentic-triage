@@ -1492,11 +1492,12 @@ export async function get_item(config, event) {
   }
   const raw = await res.json();
   // A transferred issue answers with a redirect, which fetch follows.
-  const home = `/repos/${event.repo}`.toLowerCase();
-  if (raw.repository_url && !raw.repository_url.toLowerCase().endsWith(home)) {
+  // The name as GitHub writes it, which is what queue entries are matched by.
+  const repo = /\/repos\/([^/]+\/[^/]+)$/.exec(raw.repository_url ?? '')?.[1] ?? event.repo;
+  if (repo.toLowerCase() !== event.repo.toLowerCase()) {
     return null;
   }
-  return _normalize(raw, event.repo);
+  return _normalize(raw, repo);
 }
 
 // ---------------------------------------------------------------------------

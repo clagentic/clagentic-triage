@@ -58,7 +58,7 @@ function makeGitHub() {
     if (pathname === '/user') {
       return json({ login: 'triage-bot' });
     }
-    const found = /^\/repos\/owner\/repo\/issues\/(\d+)(\/comments)?$/.exec(pathname);
+    const found = /^\/repos\/owner\/repo\/issues\/(\d+)(\/comments)?$/i.exec(pathname);
     const issue = found && state.issues[found[1]];
     if (!issue) {
       return json({ message: 'Not Found' }, 404);
@@ -177,13 +177,20 @@ describe('reply', () => {
     { name: 'AC2: the same command a second time posts nothing', records: 1 },
     { name: 'AC2: a run whose queue write failed after the post is completed by the next', lock: true, records: 1 },
     { name: 'without a waiting entry one answered record is added, once', bare: true, records: 1 },
+    { name: 'a repository typed in other letter case still finds the entry', repo: 'owner/REPO', records: 1 },
   ];
   for (const row of AGAIN) {
     it(row.name, async () => {
       if (!row.bare) await queued(42);
       if (row.lock) await holdLock();
+      // Only with every repository of an owner watched is another letter case in scope.
+      if (row.repo) {
+        const settings = JSON.parse(await readFile(configPath, 'utf8'));
+        await writeFile(configPath, JSON.stringify({ ...settings, source: { org: 'owner', repos: ['*'] } }));
+      }
+      const send = async (text) => cli('reply', row.repo ?? 'owner/repo', '42', '--body-file', await bodyFile(text));
 
-      assert.equal(await reply(TEXT), row.lock ? 1 : 0);
+      assert.equal(await send(TEXT), row.lock ? 1 : 0);
       const url = gh.issues[42].comments[0].html_url;
       if (row.lock) {
         assert.ok(printed.out === '' && printed.err.startsWith(`${url}\n`), printed.err);
@@ -192,7 +199,7 @@ describe('reply', () => {
         await rm(`${config.pending_queue}.lock`);
       }
       // Line endings and outer whitespace do not make it another text.
-      assert.equal(await reply(`\n${TEXT.replace('\r\n', '\n')}  `), 0);
+      assert.equal(await send(`\n${TEXT.replace('\r\n', '\n')}  `), 0);
 
       assert.equal(gh.writes().length, 1);
       const entries = await readAll(config);
@@ -356,21 +363,28 @@ describe('the poll and an answered issue', () => {
   const asked = () => gh.requests.filter((r) => r === `GET ${API}/42/comments`).length;
 
   const QUIET = [
-    ['AC7: no label change after the answer', () => ago(1), 0],
-    ['AC7: a label change after the answer', later, 1],
+    { name: 'AC7: no label change after the answer', updatedAt: () => ago(1), reads: 0 },
+    { name: 'AC7: a label change after the answer, long past', updatedAt: later, sincePoll: 3_600_000, reads: 1 },
+    { name: 'a message in the same second as the last look is still seen', updatedAt: later, sincePoll: 200, write: true },
   ];
-  for (const [name, updatedAt, reads] of QUIET) {
-    it(name, async () => {
+  for (const row of QUIET) {
+    it(row.name, async (t) => {
       await queued(42);
       await reply(TEXT);
-      gh.issues[42].updated_at = updatedAt();
+      const updatedAt = `${row.updatedAt().slice(0, 19)}Z`;
+      gh.issues[42].updated_at = updatedAt;
+      t.mock.timers.enable({ apis: ['Date'], now: Date.parse(updatedAt) + (row.sincePoll ?? 0) });
       const before = asked();
 
-      for (let i = 0; i < 3; i += 1) await poll();
+      for (let i = 0; i < 3; i += 1) {
+        await poll();
+        // The stub stamps this with the second of the first look.
+        if (row.write && i === 0) gh.comment(42, 'One more thing.');
+      }
 
-      assert.equal(llm.prompts.length, 0);
-      assert.equal(asked() - before, reads);
-      assert.equal((await readAll(config)).length, 1);
+      assert.equal(asked() - before, row.write ? 2 : row.reads);
+      assert.equal(llm.prompts.length, row.write ? 1 : 0);
+      assert.equal((await readAll(config)).length, row.write ? 2 : 1);
     });
   }
 

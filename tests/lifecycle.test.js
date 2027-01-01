@@ -1009,6 +1009,18 @@ describe('release step', () => {
       mock.timers.setTime(Date.now() + 61_000);
       await runLifecycleCycle(own, githubAdapter, routeEvent, state);
 
+      // Read before release-notice runs, so the entry is the sweep's own.
+      const entries = await readAll(own);
+      const left = entries.filter((i) => i.queue_reason === 'left_open_at_release');
+      assert.equal(left.length, added);
+      assert.equal(entries.length, 1);
+      if (added) {
+        assert.deepEqual(
+          [left[0].status, left[0].release_tag, left[0].assessment.not_assessed, left[0].event.title],
+          ['pending', 'v3', true, 'Issue 42'],
+        );
+      }
+
       const configPath = join(dir, 'config.json');
       await writeFile(configPath, JSON.stringify({ source: { repos: ['owner/repo'] }, pending_queue: queue }));
       const saved = { ...process.env };
@@ -1020,16 +1032,7 @@ describe('release step', () => {
       mock.method(process.stdout, 'write', (chunk, ...rest) => (typeof chunk === 'string' ? true : write(chunk, ...rest)));
       await main(['node', 'cli', 'release-notice', 'owner/repo', 'v3', '--config', configPath]);
 
-      const entries = await readAll(own);
-      const left = entries.filter((i) => i.queue_reason === 'left_open_at_release');
-      assert.equal(left.length, added);
-      assert.equal(entries.length, 1);
-      if (added) {
-        assert.deepEqual(
-          [left[0].status, left[0].release_tag, left[0].assessment.not_assessed, left[0].event.title],
-          ['pending', 'v3', true, 'Issue 42'],
-        );
-      }
+      assert.deepEqual(await readAll(own), entries);
       assert.deepEqual(gh.writes, stableWrites(42).slice(0, 3));
     });
   }
