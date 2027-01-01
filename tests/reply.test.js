@@ -41,8 +41,10 @@ function makeGitHub() {
   };
   state.comment = (number, body, login = 'someone', type = 'User') => {
     const id = state.nextId += 1;
-    const comment = { id, body, user: { login, type }, created_at: new Date().toISOString(), html_url: `https://example.test/c/${id}` };
-    state.issues[number].comments.push(comment);
+    // GitHub stamps by the whole second.
+    const at = `${new Date().toISOString().slice(0, 19)}Z`;
+    const comment = { id, body, user: { login, type }, created_at: at, html_url: `https://example.test/c/${id}` };
+    Object.assign(state.issues[number], { updated_at: at }).comments.push(comment);
     return comment;
   };
   state.writes = () => state.requests.filter((r) => !r.startsWith('GET '));
@@ -62,9 +64,13 @@ function makeGitHub() {
       return json({ message: 'Not Found' }, 404);
     }
     if (found[2]) {
-      return method === 'POST'
-        ? json(state.comment(found[1], JSON.parse(init.body).body, 'triage-bot'), 201)
-        : json(issue.comments);
+      if (method === 'POST') {
+        return json(state.comment(found[1], JSON.parse(init.body).body, 'triage-bot'), 201);
+      }
+      const read = json(issue.comments);
+      state.afterRead?.();
+      state.afterRead = null;
+      return read;
     }
     if (state.failRead.has(Number(found[1]))) {
       return json({ message: 'boom' }, 500);
@@ -384,18 +390,41 @@ describe('the poll and an answered issue', () => {
     assert.deepEqual(entries.map((e) => [e.status, e.reassessed_from]), [['answered', undefined], ['pending', item.id]]);
   });
 
-  for (const status of [null, 'approved', 'rejected', 'overridden']) {
-    it(`AC9: an issue whose entry was ${status ?? 'never there'} is quiet after reply until a person writes`, async () => {
-      if (status) await resolveItem(config, (await queued(42)).id, { action: status });
-      await reply(TEXT);
-      gh.issues[42].updated_at = later();
+  const LATER = [
+    { name: 'AC9: an issue without an entry is quiet after reply until a person writes' },
+    { name: 'AC9: one whose entry was approved, too', status: 'approved' },
+    { name: 'AC9: one whose entry was rejected, too', status: 'rejected' },
+    { name: 'AC9: one whose entry was overridden, too', status: 'overridden' },
+    { name: 'a pending entry behind a rejected one leaves an answered one newest', status: 'rejected', older: true },
+    { name: 'a message posted while the answer is written is seen, on an empty thread', during: true },
+    { name: 'and after an earlier comment', during: true, earlier: true },
+    { name: 'and during the run that completes a failed record', during: true, completing: true },
+  ];
+  for (const row of LATER) {
+    it(row.name, async () => {
+      if (row.earlier) gh.comment(42, 'Any news?');
+      if (row.older) await queued(42);
+      if (row.status) await resolveItem(config, (await queued(42)).id, { action: row.status });
+      if (row.completing) {
+        await queued(42);
+        await holdLock();
+        assert.equal(await reply(TEXT), 1);
+        await rm(`${config.pending_queue}.lock`);
+      }
+      if (row.during) gh.afterRead = () => gh.comment(42, 'One more thing.');
+      assert.equal(await reply(TEXT), 0);
+      assert.equal((await readAll(config)).at(-1).status, 'answered');
+      if (row.older) assert.deepEqual((await readAll(config)).map((e) => e.status), ['answered', 'rejected', 'answered']);
 
+      if (!row.during) {
+        gh.issues[42].updated_at = later();
+        await poll();
+        assert.equal(llm.prompts.length, 0);
+        gh.comment(42, 'One more thing.');
+        gh.issues[42].updated_at = new Date(Date.now() + 120_000).toISOString();
+      }
       await poll();
-      assert.equal(llm.prompts.length, 0);
 
-      gh.comment(42, 'One more thing.');
-      gh.issues[42].updated_at = new Date(Date.now() + 120_000).toISOString();
-      await poll();
       assert.equal((await readAll(config)).at(-1).status, 'pending');
       assert.equal(llm.prompts.length, 1);
     });

@@ -76,6 +76,8 @@ export async function replyToIssue(config, adapter, { repo, number, readText, dr
     return _refused(`${name} is a pull request; only issues are answered`);
   }
 
+  // Just under the whole second, as the source stamps comments by the second.
+  const readAt = new Date(Math.floor(Date.now() / 1000) * 1000 - 1).toISOString();
   const comments = await adapter.list_comments(config, issue);
   const { index, unanswered } = await _findPosted(config, adapter, comments, text);
   const posted = index === -1 ? null : comments[index];
@@ -108,6 +110,7 @@ export async function replyToIssue(config, adapter, { repo, number, readText, dr
     taken = await answerIssue(config, {
       event: issue,
       comment_url: url,
+      read_at: readAt,
       consumed_comment: before && { id: before.id ?? null, created_at: before.created_at ?? null },
     });
   } catch (e) {

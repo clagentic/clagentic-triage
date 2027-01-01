@@ -159,10 +159,11 @@ no assessment).
 ### Answered issues
 
 `reply` gives every pending entry of the issue the final status `answered`, with the
-address of the comment; without one it adds an `answered` record. The poll does not
-assess such an issue again until a person, not an App or bot, writes a comment newer
-than the answer. Then the whole thread is assessed and gives a new entry that names
-the answered one. Comments are read only when the issue was updated after the answer.
+address of the comment; it adds an `answered` record when none was pending or the newest
+entry is still not answered. The poll does not assess such an issue again until a person,
+not an App or bot, writes a comment that was not in the thread `reply` read. Then the
+whole thread is assessed and gives a new entry that names the answered one. Comments are
+read only when the issue was updated after that read, so the answer itself causes one read.
 
 ### Failed model calls
 

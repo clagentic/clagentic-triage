@@ -425,19 +425,21 @@ function _noAssessment() {
 
 /**
  * Record that an issue was answered (DD-022). Every pending entry of the issue
- * becomes 'answered'. With none pending one 'answered' record is added, so the
- * poll does not take the issue for a new one; repeating the call for the same
- * comment then writes nothing.
+ * becomes 'answered'. With none pending, or when the newest entry is still not an
+ * answered one, an 'answered' record is added, so the poll always judges the issue
+ * by an answered entry. Repeating the call for the same comment writes nothing.
  *
  * @param {object} config
  * @param {object} opts
  * @param {object} opts.event - the issue as a normalized Event
  * @param {string} opts.comment_url - address of the comment that answers
+ * @param {string} opts.read_at - ISO time just before the thread was read; becomes
+ *   resolved_at, so nothing the read did not hold counts as seen
  * @param {{id: number|null, created_at: string|null}|null} [opts.consumed_comment] - last
  *   comment in the thread before the answer
  * @returns {Promise<string[]>} ids of the entries that were pending
  */
-export async function answerIssue(config, { event, comment_url, consumed_comment = null }) {
+export async function answerIssue(config, { event, comment_url, read_at, consumed_comment = null }) {
   const filePath = queuePath(config);
   return withQueueLock(filePath, async () => {
     const entries = await readEntries(filePath);
@@ -454,7 +456,7 @@ export async function answerIssue(config, { event, comment_url, consumed_comment
       return {
         ...rest,
         status: 'answered',
-        resolved_at: new Date().toISOString(),
+        resolved_at: read_at,
         resolved_action: 'respond',
         comment_url,
         ...(consumed_comment ? { consumed_comment } : {}),
@@ -463,7 +465,7 @@ export async function answerIssue(config, { event, comment_url, consumed_comment
     for (const entry of pending) {
       entry.record = answer(entry.record);
     }
-    if (pending.length === 0) {
+    if (pending.length === 0 || ofIssue.at(-1).record.status !== 'answered') {
       const assessment = newest?.assessment ?? _noAssessment();
       entries.push({ raw: '', record: answer(_newItem({ event, assessment, queue_reason: 'answered' })) });
     }

@@ -1245,6 +1245,8 @@ path; it changes to the service's user before anything of triage runs.
 **Rationale:**
 - An overridden entry is assessed again by the poll and an approved one is never looked at
   again. An answered issue needs neither: it is quiet until the person writes.
+- Only what `reply` read counts as seen, so a message arriving while the answer is posted
+  or recorded is still assessed.
 - Any person's comment counts, not only the last one: a bot writing after them must not
   hide the message.
 - The text is not judged. Only an empty text and one holding a hidden mark of triage are
@@ -1257,6 +1259,8 @@ path; it changes to the service's user before anything of triage runs.
   the service's user with a clean environment; the caller's text file is opened before that.
 
 **Known limits:**
-- A message that reaches the thread while an answer is being written counts as seen.
+- The entry's `resolved_at` is the host's time just before the thread was read, compared
+  with the source's times; a host clock running ahead can hide a message written right
+  after the read on a thread that had no comment.
 - Issues closed in the meantime are not polled, so a later message there is not noticed.
 
