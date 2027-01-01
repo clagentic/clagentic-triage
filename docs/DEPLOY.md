@@ -173,21 +173,48 @@ restarts the service. Nothing is copied from the old checkout. The queue,
 records, key file, config and env file stay where they are, unchanged, so a
 config that names data by full path keeps working.
 
-The old program files stay in the data folder and are no longer used. Keep them
-as long as you may want to go back. When you delete them, delete only these:
-`.git/`, `.npm-cache/`, `.installed-sha`, `node_modules/`, `deploy/`, `src/`,
-`tests/`, `docs/`, `media/`, `package.json`, `package-lock.json`, `README.md`,
-`CLAUDE.md`, `LICENSE`, `VERSION`, `.gitignore`, `.env.example`, `.crew/` and
-`.clagentic/`. Keep `.triage/`, `triage.config.json`, your queue and your key
-file.
+### The old program files are removed
 
-**Going back.** While the old program files are still there: put the version you
-want on a branch of the remote, clone that branch into a new folder, and run its
-`deploy/install.sh` with `CLAGENTIC_TRIAGE_GIT_REF` set to that branch and
+The old program files in the data folder are no longer used. The installer
+removes them as its last step, once the service is seen active and the record of
+the installed commit is written. It does this only when the data folder holds
+both `.git/` and `.installed-sha`, which only a single-folder version left there.
+A run that skips, a run whose service did not become active and a run with
+`CLAGENTIC_TRIAGE_SKIP_SYSTEMD=1` remove nothing.
+
+**Removed:** every path that the history of the checkout in the code folder has
+ever held, and `.git/`, `.installed-sha`, `.npm-cache/`, `node_modules/` (at the
+top of the data folder) and `deploy/clagentic-triage-run`. The log names each
+top-level entry before it is removed. A file of yours that has the name of such a
+path is removed with it. A link is removed itself and never followed.
+
+**Stays,** at the top of the data folder: `.triage/`, `triage.config.json`, names
+ending in `.pem` or `.jsonl`, and the lock and temporary files of the queue
+beside such a `.jsonl` file.
+
+**Anything else,** at any depth (for example a settings file you put into
+`deploy/`, or a queue with another name): nothing at all is removed. The log
+names up to ten of these paths and the install still succeeds. Move them
+elsewhere, adjust the settings that name them, and run the installer with
+`CLAGENTIC_TRIAGE_FORCE_UPDATE=1`. Or delete the program files by hand: the
+entries listed under "Removed", never your own files.
+
+The removal runs as the service's user. When it cannot remove everything, or
+cannot look into a folder, the log says so, the install still succeeds, and the
+next install that does not skip tries again.
+
+**Going back.** Put the version you want on a branch of the remote, clone that
+branch into a new folder, and run its `deploy/install.sh` with
+`CLAGENTIC_TRIAGE_GIT_REF` set to that branch and
 `CLAGENTIC_TRIAGE_FORCE_UPDATE=1`, so that it does not skip on its own record of
-an earlier install. That version installs into the install directory again and
-rewrites the unit, the wrapper and the command. The code folder can then be
-deleted.
+an earlier install. Between versions with two folders nothing more is needed.
+
+A single-folder version needs, once the old program files are gone, a data folder
+of its own: set `CLAGENTIC_TRIAGE_INSTALL_DIR` to a new or empty folder. After
+the run, stop the service, copy your config, queue, `.triage/` and key file into
+that folder keeping their owner and rights, change any setting that names them by
+full path, and start the service. That version rewrites the unit, the wrapper and
+the command; the code folder can then be deleted.
 
 ## The command on the path
 
