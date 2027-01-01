@@ -40,6 +40,9 @@ function makeFakeAdapter({ initialComments = [], initialLabels = [] } = {}) {
     async list_comments() {
       return state.comments;
     },
+    async is_own_comment() {
+      return true;
+    },
     async post_comment(_config, _event, body) {
       state.postCommentCalls += 1;
       const url = `https://github.com/owner/repo/issues/1#comment-${state.postCommentCalls}`;

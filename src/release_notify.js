@@ -7,9 +7,10 @@
  * works through the adapter-level primitives (post_comment, list_comments,
  * is_own_comment, get_item_labels, label_item, unlabel_item).
  *
- * Nothing twice: every comment ends in a hidden marker naming the version, and
- * a marker counts only in a comment written by the identity triage posts with,
- * so nobody else can suppress a notice by pasting one.
+ * Nothing twice: every comment ends in a hidden marker naming the kind and the
+ * version, and a marker counts only in a comment written by the identity triage
+ * posts with, so nobody else can suppress a notice by pasting one. An adapter
+ * that cannot tell its own comments posts no notice.
  */
 
 import { resolveVocabulary } from './labels.js';
@@ -19,12 +20,15 @@ import { applyStatus, statusLabel } from './status_transition.js';
 const RELEASED_STATUS_VALUE = 'released';
 const IN_BETA_STATUS_VALUE = 'in-beta';
 
-/** Hidden marker, last in the comment; task_id is present for the status hook only. */
-const MARKER_RE = /<!-- clagentic-triage:release (?:task_id=(.*?) )?version=(.*?) -->\s*$/;
+/**
+ * Hidden marker, last in the comment; task_id is present for the status hook
+ * only, and a marker without a kind is a stable one.
+ */
+const MARKER_RE = /<!-- clagentic-triage:release (?:task_id=(.*?) )?(?:kind=(prerelease|stable) )?version=(.*?) -->\s*$/;
 
-function _marker(task_id, version) {
+function _marker(task_id, kind, version) {
   const task = task_id ? `task_id=${task_id} ` : '';
-  return `<!-- clagentic-triage:release ${task}version=${version ?? ''} -->`;
+  return `<!-- clagentic-triage:release ${task}kind=${kind} version=${version ?? ''} -->`;
 }
 
 /** "v1.2.0" and "1.2.0" name one version. */
@@ -82,28 +86,31 @@ function _template(config, key, fallback) {
 }
 
 /**
- * True when our own comment already carries this version's notice. A marker
- * with a task_id and one without cover each other; two tasks do not.
+ * What the thread says: `told`, our own comment already carries this notice (a
+ * marker with a task_id and one without cover each other; two tasks do not);
+ * `answered`, a person wrote after our own prerelease notice.
  */
-async function _alreadyPosted(config, adapter, comments, task_id, version) {
+async function _readThread(config, adapter, comments, task_id, kind, version) {
+  let told = false;
+  let answered = false;
+  let beta = false;
   for (const comment of comments) {
+    if (!(await adapter.is_own_comment(config, comment))) {
+      answered ||= beta && comment.user?.type !== 'Bot';
+      continue;
+    }
     const found = MARKER_RE.exec(comment.body ?? '');
     if (!found) {
       continue;
     }
-    const [, foundTask, foundVersion] = found;
-    if (!_sameVersion(foundVersion, String(version ?? ''))) {
-      continue;
-    }
-    if (foundTask && task_id && foundTask !== task_id) {
-      continue;
-    }
-    // An adapter without the method cannot tell authors apart.
-    if (typeof adapter.is_own_comment !== 'function' || (await adapter.is_own_comment(config, comment))) {
-      return true;
-    }
+    const [, foundTask, foundKind = 'stable', foundVersion] = found;
+    beta ||= foundKind === 'prerelease';
+    told ||=
+      foundKind === kind &&
+      _sameVersion(foundVersion, String(version ?? '')) &&
+      !(foundTask && task_id && foundTask !== task_id);
   }
-  return false;
+  return { told, answered };
 }
 
 /** Per issue, so two deliveries of one release cannot both find no marker. */
@@ -128,7 +135,7 @@ function _inTurn(key, task) {
  *
  * @param {object} config
  * @param {object} adapter - source adapter (post_comment, list_comments,
- *   get_item_labels, label_item, unlabel_item; is_own_comment when it has one)
+ *   is_own_comment, get_item_labels, label_item, unlabel_item)
  * @param {object} target
  * @param {string} target.repo    - "owner/repo"
  * @param {number} target.number  - issue/PR number
@@ -140,8 +147,11 @@ function _inTurn(key, task) {
  * @param {string|null} [target.task_url]
  * @param {object} [opts]
  * @param {boolean} [opts.dryRun] - write nothing; say what would be posted
- * @returns {Promise<{ posted: boolean, labeled: boolean, told: boolean, status: string|null, body: string, comment_url: string|null }>}
- *   told: the notice was already there; status: the status/* value it sets
+ * @returns {Promise<{ posted: boolean, labeled: boolean, told: boolean, answered: boolean,
+ *   refused: boolean, status: string|null, body: string, comment_url: string|null }>}
+ *   told: the notice was already there; answered: a person wrote after our
+ *   prerelease notice; refused: nothing is done, the adapter cannot tell its
+ *   own comments; status: the status/* value it sets
  */
 export async function applyReleaseNotice(config, adapter, target, { dryRun = false } = {}) {
   const { repo, number, url, task_id, task_url = null, version = null, release_url = null, prerelease = false } = target;
@@ -159,9 +169,19 @@ export async function applyReleaseNotice(config, adapter, target, { dryRun = fal
   const body = _renderTemplate(template, { version, release_url, task_url, task_id, repo, number })
     .replace(/\[([^\]]*)\]\(\)/g, '$1');
 
+  const nothing = { posted: false, labeled: false, told: false, answered: false, refused: false, status: null, body, comment_url: null };
+  if (typeof adapter.is_own_comment !== 'function') {
+    console.warn(
+      `[release] no notice on ${repo}#${number}: the adapter has no is_own_comment, ` +
+      'so it cannot tell its own comments from anybody else\'s',
+    );
+    return { ...nothing, refused: true };
+  }
+
+  const kind = prerelease ? 'prerelease' : 'stable';
   return _inTurn(`${repo}#${number}`, async () => {
     const comments = await adapter.list_comments(config, event);
-    const told = await _alreadyPosted(config, adapter, comments, task_id, version);
+    const { told, answered } = await _readThread(config, adapter, comments, task_id, kind, version);
 
     const status = await _statusFor(config, adapter, event, prerelease);
 
@@ -170,7 +190,7 @@ export async function applyReleaseNotice(config, adapter, target, { dryRun = fal
     let labeled = false;
     if (!dryRun) {
       if (!told) {
-        commentUrl = await adapter.post_comment(config, event, `${body}\n\n${_marker(task_id, version)}`);
+        commentUrl = await adapter.post_comment(config, event, `${body}\n\n${_marker(task_id, kind, version)}`);
         posted = true;
       }
       if (status !== null) {
@@ -178,6 +198,6 @@ export async function applyReleaseNotice(config, adapter, target, { dryRun = fal
       }
     }
 
-    return { posted, labeled, told, status, body, comment_url: commentUrl };
+    return { ...nothing, posted, labeled, told, answered, status, comment_url: commentUrl };
   });
 }

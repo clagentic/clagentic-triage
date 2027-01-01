@@ -37,7 +37,7 @@ export async function list_issues_by_label(config, label) { }          // return
 export function is_repo_in_watch_scope(config, repo) { }               // returns boolean (no network call)
 export async function get_release_issues(config, release) { }          // returns { previous_tag, issues }
 export async function get_release_by_tag(config, repo, tag) { }        // returns release Event|null
-export async function is_own_comment(config, comment) { }              // returns boolean (optional)
+export async function is_own_comment(config, comment) { }              // returns boolean
 export function get_pr_closing_issues(config, event) { }               // returns { closingIssues, crossRepoRefs }
 
 // --- Webhook interface (required for inbound webhook server) ---
@@ -144,11 +144,12 @@ read throws; a rate limit throws with code `rate_limited`.
 
 The published release of a tag, as `list_releases` normalizes it.
 
-**`is_own_comment(config, comment) -> boolean`** (optional)
+**`is_own_comment(config, comment) -> boolean`** (required for release notices)
 
 Whether a comment from `list_comments` was written by the identity the adapter posts
-with. The release notice counts its marker only in such a comment; without this method
-it counts the marker in any comment.
+with. The release notice counts its marker only in such a comment. With an adapter
+that lacks this method no release notice is posted, no label changed and no issue
+closed, and the log says so. Comments carry `user.type` (`Bot` for an App).
 
 **Error codes on writes.** `post_comment`, `list_comments`, `label_item`,
 `close_item_completed` and `get_item_labels` should raise `rate_limited` for a rate

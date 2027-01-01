@@ -50,6 +50,7 @@ function makeFakeAdapter() {
     state,
     adapter: {
       async list_comments() { return state.comments; },
+      async is_own_comment() { return true; },
       async post_comment(_c, _e, body) {
         state.postCommentCalls += 1;
         state.comments.push({ body });

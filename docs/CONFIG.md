@@ -532,11 +532,17 @@ references, as they stand at that time). Release notes are not read. See DD-021.
 - **Stable release**: a comment, `status/released` as the only status label, and the
   issue is closed as completed if it is open. A closed issue is not reopened. An issue
   closed as not planned gets nothing. Pull requests get nothing.
-- **Links added after the merge** count, except when the pull request's author, without
-  rights on the repository, edited its text after the merge; that pull request then
-  gives no issue.
-- **Nothing twice.** Each comment ends in a hidden marker naming the version. Only a
-  marker in a comment written by the identity triage posts with counts.
+- **A person who wrote after the beta notice**: when a person, not an App, commented on
+  an open issue after our prerelease notice, the stable release comments and applies
+  `released` but does not close it. The log and `release-notice` say so.
+- **Links added after the merge** count, except for a pull request whose author has no
+  rights on the repository (and is no App) and edited its text at any time after the
+  merge, whoever edited it later. An edit whose editor GitHub no longer names counts as
+  the author's. Such a pull request gives no issue.
+- **Nothing twice.** Each comment ends in a hidden marker naming the kind (prerelease or
+  stable) and the version, so a tag that was a prerelease and became stable can be told
+  with `release-notice`. Only a marker in a comment written by the identity triage posts
+  with counts.
 - **By hand**: `clagentic-triage release-notice <owner/repo> <tag> [--dry-run]`.
 
 ```json

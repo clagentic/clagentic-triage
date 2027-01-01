@@ -1207,13 +1207,19 @@ only a stable release applies `released` and closes. This replaces the release-b
   label and close unrelated issues.
 - `closingIssuesReferences` is read as it stands at the release, so a link added after
   the merge counts. An author without rights on the repository could otherwise have any
-  issue told and closed by editing their merged pull request, so such an edit drops that
-  pull request.
+  issue told and closed by editing their merged pull request, so any such edit after
+  the merge drops that pull request. All edits are looked at: a later edit by somebody
+  else leaves the author's words in place. Pull requests of a commit, closing issues
+  and edits are read to their last page, and a commit without an answer is an error.
+- An issue is not closed over the word of a person who wrote after the prerelease
+  notice; it is told and labelled, and stays open to be looked at.
 - A prerelease is not a release for the person waiting, so the issue stays open and gets
   its own value, `in-beta`, between `awaiting-release` and `released`. Issues are found
   by the pull requests of a release, never by that label.
 - The marker that prevents a second comment counts only in a comment of triage's own
-  identity, so nobody else can suppress a notice.
+  identity, so nobody else can suppress a notice; an adapter that cannot tell its own
+  comments posts none. The marker names the kind, since one tag can be a prerelease and
+  later a stable release.
 - Releases already in the lifecycle record stay done, whatever the entry holds. None of
   them speaks, also not when a retried merge routes later releases again.
 

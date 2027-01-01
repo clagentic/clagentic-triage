@@ -600,33 +600,21 @@ describe('runLifecycleCycle — record of work done', () => {
   it('routes a release again after the retried merge it covers, so released stays last', async () => {
     quiet();
     mock.timers.enable({ apis: ['Date'], now: Date.now() });
-    const { github } = setup({ pulls: [rawPr(1, ago(2))] });
-    const routed = [];
-    const release = { id: 'owner/repo#release-5', type: 'release', repo: 'owner/repo', metadata: { published_at: ago(1) } };
-    const adapter = {
-      ...githubAdapter,
-      list_lifecycle_events: async (...args) => ({
-        ...(await githubAdapter.list_lifecycle_events(...args)),
-        releases: [release],
-      }),
-    };
-    const routeFn = async (config, event, source) => {
-      if (event.type !== 'release') {
-        await routeEvent(config, event, source);
-      }
-      routed.push(event.type);
-      return { applied: true };
-    };
+    const gh = makeReleaseRepo({ pulls: [pull(5, [42])] });
+    gh.releases.push(gh.stable);
+    gh.merged = [rawPr(5, ago(4))];
+    gh.failMerge = true;
+    globalThis.fetch = gh.fetch;
     const config = makeConfig({ github_token: () => 'test-token', lifecycle_state: stateFile() });
     const state = createLifecycleBackoffState();
-    github.onClosingIssues = () => [{ message: 'boom' }, 500];
-    await runLifecycleCycle(config, adapter, routeFn, state);
+    await runLifecycleCycle(config, githubAdapter, routeEvent, state);
 
-    github.onClosingIssues = null;
+    gh.failMerge = false;
+    gh.writes.length = 0;
     later(61_000);
-    await runLifecycleCycle(config, adapter, routeFn, state);
+    await runLifecycleCycle(config, githubAdapter, routeEvent, state);
 
-    assert.deepEqual(routed, ['release', 'pr', 'release']);
+    assert.deepEqual(gh.writes, [...relabel(42, 'awaiting-release'), ...relabel(42, 'released')]);
   });
 
   it('AC9: keeps a malformed record file aside and goes on', async () => {
@@ -766,20 +754,20 @@ function makeReleaseRepo({ pulls = [], issues = {}, notes = '' } = {}) {
     number: pull.number,
     merged: true,
     mergedAt: ago(10),
-    lastEditedAt: pull.editor ? ago(5) : null,
+    lastEditedAt: pull.edits ? ago(5) : null,
     authorAssociation: pull.association ?? 'NONE',
     author: { login: 'outsider', __typename: 'User' },
-    editor: pull.editor ? { login: pull.editor } : null,
     repository: { nameWithOwner: 'owner/repo' },
     mergeCommit: { oid: pull.mergeCommit ?? sha(pull) },
-    closingIssuesReferences: {
-      nodes: pull.closes.map((n) => ({
-        number: n, url: `https://example.test/issues/${n}`,
-        state: gh.issues[n]?.state, stateReason: gh.issues[n]?.stateReason,
-        repository: { nameWithOwner: 'owner/repo' },
-      })),
-    },
+    // A paged pull request gives its first closing issue now and the rest after.
+    closingIssuesReferences: connection(closingNodes(pull.paged ? pull.closes.slice(0, 1) : pull.closes), pull.paged),
   });
+  const closingNodes = (numbers) => numbers.map((n) => ({
+    number: n, url: `https://example.test/issues/${n}`,
+    state: gh.issues[n]?.state, stateReason: gh.issues[n]?.stateReason,
+    repository: { nameWithOwner: 'owner/repo' },
+  }));
+  const connection = (nodes, hasNextPage = false) => ({ pageInfo: { hasNextPage: Boolean(hasNextPage), endCursor: 'next' }, nodes });
 
   gh.fetch = async (url, init = {}) => {
     const { pathname, searchParams } = new URL(url);
@@ -790,18 +778,35 @@ function makeReleaseRepo({ pulls = [], issues = {}, notes = '' } = {}) {
     }
     gh.reads.push(`${method} ${pathname}`);
     if (pathname === '/graphql') {
-      const { variables } = JSON.parse(init.body);
+      const { query, variables } = JSON.parse(init.body);
+      const answer = (repository) => json({ data: { repository } });
+      const numbered = gh.pulls.find((p) => p.number === variables.number);
+      const committed = (oid) => gh.pulls.find((p) => sha(p) === oid);
+      if (query.includes('userContentEdits')) {
+        const nodes = numbered.edits.map((login) => ({ editedAt: ago(5), editor: login ? { login } : null }));
+        return answer({ pullRequest: { userContentEdits: connection(nodes) } });
+      }
+      if (variables.oid !== undefined) {
+        return answer({ object: { associatedPullRequests: connection([pullNode(committed(variables.oid))]) } });
+      }
+      if (variables.number !== undefined && variables.after !== undefined) {
+        const rest = closingNodes(numbered.closes.slice(1));
+        return answer({ pullRequest: { closingIssuesReferences: connection(rest) } });
+      }
       if (variables.number !== undefined) {
-        const { closes } = gh.pulls.find((p) => p.number === variables.number);
-        const nodes = closes.map((n) => ({ number: n, repository: { owner: { login: 'owner' }, name: 'repo' } }));
-        return json({ data: { repository: { pullRequest: { closingIssuesReferences: { nodes } } } } });
+        if (gh.failMerge) {
+          return json({ message: 'boom' }, 500);
+        }
+        const nodes = numbered.closes.map((n) => ({ number: n, repository: { owner: { login: 'owner' }, name: 'repo' } }));
+        return answer({ pullRequest: { closingIssuesReferences: { nodes } } });
       }
       const repository = {};
       for (const [key, oid] of Object.entries(variables).filter(([k]) => /^c\d+$/.test(k))) {
-        const pull = gh.pulls.find((p) => sha(p) === oid);
-        repository[key] = { associatedPullRequests: { nodes: pull ? [pullNode(pull)] : [] } };
+        const pull = committed(oid);
+        const nodes = pull && !pull.paged ? [pullNode(pull)] : [];
+        repository[key] = { associatedPullRequests: connection(nodes, pull?.paged) };
       }
-      return json({ data: { repository } });
+      return answer(repository);
     }
     if (pathname === '/user') {
       return json({ login: 'triage-bot' });
@@ -810,7 +815,7 @@ function makeReleaseRepo({ pulls = [], issues = {}, notes = '' } = {}) {
       return json({ default_branch: 'main' });
     }
     if (pathname === '/repos/owner/repo/pulls') {
-      return json([]);
+      return json(searchParams.get('state') === 'closed' ? (gh.merged ?? []) : []);
     }
     if (pathname === '/repos/owner/repo/releases') {
       return json(gh.releases);
@@ -865,10 +870,10 @@ const stableWrites = (n) => [`comment ${n}`, ...relabel(n, 'released'), `close $
 const betaWrites = (n) => [`comment ${n}`, ...relabel(n, 'in-beta')];
 const BETA_TEXT =
   'The change for this issue is in the beta release [v2](https://example.test/releases/v2), which you can try now. ' +
-  'We will post here again when it is in a stable release.\n\n<!-- clagentic-triage:release version=v2 -->';
+  'We will post here again when it is in a stable release.\n\n<!-- clagentic-triage:release kind=prerelease version=v2 -->';
 const STABLE_TEXT =
   'The change for this issue is released in [v3](https://example.test/releases/v3).' +
-  '\n\n<!-- clagentic-triage:release version=v3 -->';
+  '\n\n<!-- clagentic-triage:release kind=stable version=v3 -->';
 
 describe('release step', () => {
   let dir;
@@ -918,18 +923,26 @@ describe('release step', () => {
     assert.ok(!gh.reads.some((r) => /issues\/(8|421)\b/.test(r)));
   });
 
+  const ownBeta = { body: BETA_TEXT.replace('version=v2', 'version=v3'), user: { login: 'triage-bot' } };
+  const person = { body: 'It still fails for me.', user: { login: 'someone', type: 'User' } };
+  const outsider = (edits) => ({ edits });
   const TOLD = [
-    ['AC4: a link added after the merge by somebody else counts', { editor: 'maintainer' }, true],
-    ['AC4: one added by an author with rights counts', { editor: 'outsider', association: 'COLLABORATOR' }, true],
-    ['AC4: one added by an author without rights does not', { editor: 'outsider' }, false],
-    ['a pull request whose merge commit is outside the range does not count', { mergeCommit: 'elsewhere' }, false],
+    ['AC4: a link added after the merge by somebody else counts', outsider(['maintainer']), {}, stableWrites(42)],
+    ['AC4: one added by an author with rights counts', { edits: ['outsider'], association: 'COLLABORATOR' }, {}, stableWrites(42)],
+    ['AC4: one added by an author without rights does not', outsider(['outsider']), {}, []],
+    ['AC15: nor when somebody else edits the text after him', outsider(['maintainer', 'outsider']), {}, []],
+    ['an edit whose editor is no longer named counts as the author\'s', outsider([null]), {}, []],
+    ['a pull request whose merge commit is outside the range does not count', { mergeCommit: 'elsewhere' }, {}, []],
+    ['pull requests of a commit and closing issues are read to the last page', { paged: true, closes: [42, 43] }, {}, [...stableWrites(42), ...stableWrites(43)]],
+    ['AC16: a person wrote after the beta notice, so it stays open', {}, { 42: { comments: [ownBeta, person] } }, stableWrites(42).slice(0, 3)],
+    ['AC17: the beta notice of the same tag does not stand for the stable one', {}, { 42: { comments: [ownBeta] } }, stableWrites(42)],
   ];
-  for (const [title, more, told] of TOLD) {
+  for (const [title, more, issues, writes] of TOLD) {
     it(title, async () => {
-      const gh = repo({ pulls: [pull(1, [42], more)] });
+      const gh = repo({ pulls: [pull(1, [42], more)], issues });
       gh.releases.push(gh.stable);
       await cycle();
-      assert.deepEqual(gh.writes, told ? stableWrites(42) : []);
+      assert.deepEqual(gh.writes, writes);
     });
   }
 

@@ -2184,22 +2184,81 @@ const RELEASE_COMMIT_BATCH = 40;
 /** author_association values that carry rights on the repository. */
 const ASSOCIATIONS_WITH_RIGHTS = new Set(['OWNER', 'MEMBER', 'COLLABORATOR']);
 
+const PAGE_INFO = 'pageInfo { hasNextPage endCursor }';
+const CLOSING_ISSUE_FIELDS = 'number url state stateReason repository { nameWithOwner }';
+const RELEASE_PULL_FIELDS = `
+  number merged mergedAt lastEditedAt authorAssociation
+  author { login __typename }
+  repository { nameWithOwner }
+  mergeCommit { oid }
+  closingIssuesReferences(first: 50) { ${PAGE_INFO} nodes { ${CLOSING_ISSUE_FIELDS} } }
+`;
+
 const RELEASE_PULL_FRAGMENT = `
   fragment pulls on Commit {
-    associatedPullRequests(first: 10) {
-      nodes {
-        number merged mergedAt lastEditedAt authorAssociation
-        author { login __typename }
-        editor { login }
-        repository { nameWithOwner }
-        mergeCommit { oid }
-        closingIssuesReferences(first: 50) {
-          nodes { number url state stateReason repository { nameWithOwner } }
+    associatedPullRequests(first: 10) { ${PAGE_INFO} nodes { ${RELEASE_PULL_FIELDS} } }
+  }
+`;
+
+const MORE_COMMIT_PULLS_QUERY = `
+  query($owner: String!, $name: String!, $oid: GitObjectID!, $after: String) {
+    repository(owner: $owner, name: $name) {
+      object(oid: $oid) {
+        ... on Commit {
+          associatedPullRequests(first: 100, after: $after) { ${PAGE_INFO} nodes { ${RELEASE_PULL_FIELDS} } }
         }
       }
     }
   }
 `;
+
+const MORE_CLOSING_ISSUES_QUERY = `
+  query($owner: String!, $name: String!, $number: Int!, $after: String) {
+    repository(owner: $owner, name: $name) {
+      pullRequest(number: $number) {
+        closingIssuesReferences(first: 100, after: $after) { ${PAGE_INFO} nodes { ${CLOSING_ISSUE_FIELDS} } }
+      }
+    }
+  }
+`;
+
+const PULL_EDITS_QUERY = `
+  query($owner: String!, $name: String!, $number: Int!, $after: String) {
+    repository(owner: $owner, name: $name) {
+      pullRequest(number: $number) {
+        userContentEdits(first: 100, after: $after) { ${PAGE_INFO} nodes { editedAt editor { login } } }
+      }
+    }
+  }
+`;
+
+/** A connection none of which has been read yet, for _allNodes. */
+const UNREAD = { pageInfo: { hasNextPage: true, endCursor: null }, nodes: [] };
+
+/**
+ * Every node of a GraphQL connection: those of the page already read and of
+ * all pages after it.
+ *
+ * @param {string} token
+ * @param {{pageInfo: {hasNextPage: boolean, endCursor: string|null}, nodes: object[]}} first
+ * @param {string} query - takes $after
+ * @param {object} variables
+ * @param {(data: object) => object|undefined} pick - the connection in the answer
+ * @returns {Promise<object[]>}
+ */
+async function _allNodes(token, first, query, variables, pick) {
+  let page = first;
+  const nodes = [...page.nodes];
+  while (page.pageInfo.hasNextPage) {
+    const data = await _graphql(token, query, { ...variables, after: page.pageInfo.endCursor }, 'get_release_issues');
+    page = pick(data);
+    if (!page) {
+      throw new AdapterError('get_release_issues: a page of the answer is missing');
+    }
+    nodes.push(...page.nodes);
+  }
+  return nodes;
+}
 
 function _commitPullsQuery(count) {
   const indexes = Array.from({ length: count }, (_, i) => i);
@@ -2214,18 +2273,31 @@ function _commitPullsQuery(count) {
 }
 
 /**
- * A closing reference counts as it stands now, except when a person without
- * rights on the repository edited the text of their own pull request after its
- * merge: that would let anyone have any issue told and closed.
+ * True when a pull request's closing references may stand for something its
+ * author, a person without rights on the repository, wrote after the merge:
+ * that would let anyone have any issue told and closed. Every edit after the
+ * merge is looked at, since a later edit by somebody else leaves his words in
+ * place. An edit whose editor GitHub no longer names counts as his, and so
+ * does an edit history that does not show the edit.
  */
-function _editedByOutsiderAfterMerge(pull) {
-  return (
-    Date.parse(pull.lastEditedAt) > Date.parse(pull.mergedAt) &&
-    pull.author?.__typename !== 'Bot' &&
-    Boolean(pull.editor?.login) &&
-    pull.editor.login === pull.author?.login &&
-    !ASSOCIATIONS_WITH_RIGHTS.has(pull.authorAssociation)
+async function _editedByOutsiderAfterMerge(token, pull, variables) {
+  const mergedMs = Date.parse(pull.mergedAt);
+  if (
+    pull.author?.__typename === 'Bot' ||
+    ASSOCIATIONS_WITH_RIGHTS.has(pull.authorAssociation) ||
+    !(Date.parse(pull.lastEditedAt) > mergedMs)
+  ) {
+    return false;
+  }
+  const edits = await _allNodes(
+    token,
+    UNREAD,
+    PULL_EDITS_QUERY,
+    { ...variables, number: pull.number },
+    (data) => data?.repository?.pullRequest?.userContentEdits,
   );
+  const after = edits.filter((edit) => Date.parse(edit.editedAt) > mergedMs);
+  return after.length === 0 || after.some((edit) => !edit.editor?.login || edit.editor.login === pull.author?.login);
 }
 
 /** Every release of a repo. Throws rather than returning a partial or empty list. */
@@ -2297,8 +2369,19 @@ export async function get_release_issues(config, release) {
     if (!data?.repository) {
       throw new AdapterError(`get_release_issues: repository ${repo} could not be read`);
     }
-    for (const commit of Object.values(data.repository)) {
-      for (const pull of commit?.associatedPullRequests?.nodes ?? []) {
+    for (const [n, oid] of batch.entries()) {
+      const first = data.repository[`c${n}`]?.associatedPullRequests;
+      if (!first) {
+        throw new AdapterError(`get_release_issues: no answer for commit ${oid} of ${repo}`);
+      }
+      const associated = await _allNodes(
+        token,
+        first,
+        MORE_COMMIT_PULLS_QUERY,
+        { owner, name, oid },
+        (more) => more?.repository?.object?.associatedPullRequests,
+      );
+      for (const pull of associated) {
         if (pull.merged && pull.repository?.nameWithOwner?.toLowerCase() === own && inRange.has(pull.mergeCommit?.oid)) {
           pulls.set(pull.number, pull);
         }
@@ -2308,13 +2391,18 @@ export async function get_release_issues(config, release) {
 
   const issues = new Map();
   for (const pull of [...pulls.values()].sort((a, b) => a.number - b.number)) {
-    const closing = (pull.closingIssuesReferences?.nodes ?? []).filter(
-      (node) => node.repository?.nameWithOwner?.toLowerCase() === own,
+    const references = await _allNodes(
+      token,
+      pull.closingIssuesReferences,
+      MORE_CLOSING_ISSUES_QUERY,
+      { owner, name, number: pull.number },
+      (more) => more?.repository?.pullRequest?.closingIssuesReferences,
     );
+    const closing = references.filter((node) => node.repository?.nameWithOwner?.toLowerCase() === own);
     if (closing.length === 0) {
       continue;
     }
-    if (_editedByOutsiderAfterMerge(pull)) {
+    if (await _editedByOutsiderAfterMerge(token, pull, { owner, name })) {
       console.warn(
         `[github adapter] ${repo}#${pull.number}: text edited after the merge by its author, who has no ` +
         'rights on the repository; it gives no issue',

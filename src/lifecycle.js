@@ -278,7 +278,6 @@ async function _tellIssue(config, adapter, releaseEvent, issue, dryRun) {
   }
 
   const prerelease = Boolean(releaseEvent.metadata?.prerelease);
-  const close = !prerelease && issue.state === 'open';
   const notice = await applyReleaseNotice(
     config,
     adapter,
@@ -292,6 +291,15 @@ async function _tellIssue(config, adapter, releaseEvent, issue, dryRun) {
     },
     { dryRun },
   );
+  if (notice.refused) {
+    return { ...result, action: 'nothing: the adapter cannot tell its own comments', body: null };
+  }
+  const closable = !prerelease && issue.state === 'open';
+  const leftOpen = closable && notice.answered;
+  const close = closable && !leftOpen;
+  if (leftOpen) {
+    console.log(`[lifecycle] ${issue.repo}#${issue.number} left open: a person wrote after the beta notice`);
+  }
   if (close && !dryRun) {
     await adapter.close_item_completed(config, { repo: issue.repo, number: issue.number, type: 'issue' });
   }
@@ -300,6 +308,7 @@ async function _tellIssue(config, adapter, releaseEvent, issue, dryRun) {
     notice.told ? 'comment already there' : 'comment',
     ...(notice.status ? [`label ${notice.status}`] : []),
     ...(close ? ['close as completed'] : []),
+    ...(leftOpen ? ['left open: a person wrote after the beta notice'] : []),
   ].join(', ');
   return {
     ...result,
@@ -314,7 +323,7 @@ async function _tellIssue(config, adapter, releaseEvent, issue, dryRun) {
 /**
  * Tell every issue of a release, one by one: a failed issue does not stop the
  * others. One that is gone or locked counts as handled; any other failure is
- * reported with `error`. A rate limit is thrown.
+ * reported with `failed` and `error`. A rate limit is thrown.
  *
  * @param {object} config
  * @param {object} adapter - source adapter (get_release_issues,
@@ -353,7 +362,7 @@ export async function tellReleaseIssues(config, adapter, releaseEvent, { dryRun 
         closed: false,
         body: null,
         action: permanent ? `nothing: ${e.code}` : 'failed',
-        ...(permanent ? {} : { error: e.message }),
+        ...(permanent ? {} : { failed: true, error: e.message }),
       });
     }
   }
@@ -379,7 +388,7 @@ export async function applyReleaseTransition(config, adapter, releaseEvent) {
   }
 
   const { issues } = await tellReleaseIssues(config, adapter, releaseEvent);
-  const failed = issues.filter((issue) => issue.error);
+  const failed = issues.filter((issue) => issue.failed);
   if (failed.length > 0) {
     throw new Error(
       `${failed.length} of ${issues.length} issue(s) not told: ${failed.map((i) => `#${i.number}`).join(', ')}`,

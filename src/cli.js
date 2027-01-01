@@ -857,7 +857,7 @@ async function cmdReleaseNotice(args, flags, deps = {}) {
       out(issue.body);
     }
   }
-  if (issues.some((issue) => issue.error)) {
+  if (issues.some((issue) => issue.failed)) {
     process.exit(1);
   }
 }
