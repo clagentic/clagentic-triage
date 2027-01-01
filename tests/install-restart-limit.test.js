@@ -31,6 +31,8 @@ import {
 import { tmpdir } from 'node:os';
 import { spawnSync } from 'node:child_process';
 
+import { BIN_DIR } from './fixtures/install-bin-dir.js';
+
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = join(__dirname, '..');
 const INSTALL_SH = join(REPO_ROOT, 'deploy', 'install.sh');
@@ -212,6 +214,7 @@ describe('deploy/install.sh — bounded restart + identity guard on the rendered
 
     const result = runInstall(
       {
+        CLAGENTIC_TRIAGE_BIN_DIR: BIN_DIR,
         CLAGENTIC_TRIAGE_INSTALL_DIR: installDir,
         CLAGENTIC_TRIAGE_SYSTEMD_UNIT_DIR: unitDir,
         CLAGENTIC_TRIAGE_RUN_USER: 'clagentic-triage-test',
@@ -329,6 +332,7 @@ describe('deploy/install.sh — bounded restart + identity guard on the rendered
 
     const result = runInstall(
       {
+        CLAGENTIC_TRIAGE_BIN_DIR: BIN_DIR,
         CLAGENTIC_TRIAGE_INSTALL_DIR: installDir,
         CLAGENTIC_TRIAGE_SYSTEMD_UNIT_DIR: unitDir,
         CLAGENTIC_TRIAGE_RUN_USER: 'clagentic-triage-test',
@@ -377,6 +381,7 @@ describe('deploy/install.sh — bounded restart + identity guard on the rendered
 
     const result = runInstall(
       {
+        CLAGENTIC_TRIAGE_BIN_DIR: BIN_DIR,
         CLAGENTIC_TRIAGE_INSTALL_DIR: installDir,
         CLAGENTIC_TRIAGE_SYSTEMD_UNIT_DIR: unitDir,
         CLAGENTIC_TRIAGE_RUN_USER: 'clagentic-triage-test',
@@ -429,6 +434,7 @@ describe('deploy/install.sh — bounded restart + identity guard on the rendered
 
     const result = runInstall(
       {
+        CLAGENTIC_TRIAGE_BIN_DIR: BIN_DIR,
         CLAGENTIC_TRIAGE_INSTALL_DIR: installDir,
         CLAGENTIC_TRIAGE_SYSTEMD_UNIT_DIR: unitDir,
         CLAGENTIC_TRIAGE_RUN_USER: 'clagentic-triage-test',
@@ -474,6 +480,7 @@ describe('deploy/install.sh — bounded restart + identity guard on the rendered
 
     const result = runInstall(
       {
+        CLAGENTIC_TRIAGE_BIN_DIR: BIN_DIR,
         CLAGENTIC_TRIAGE_INSTALL_DIR: installDir,
         CLAGENTIC_TRIAGE_SYSTEMD_UNIT_DIR: unitDir,
         CLAGENTIC_TRIAGE_RUN_USER: 'clagentic-triage-test',
@@ -509,6 +516,7 @@ describe('deploy/install.sh — bounded restart + identity guard on the rendered
 
     const result = runInstall(
       {
+        CLAGENTIC_TRIAGE_BIN_DIR: BIN_DIR,
         CLAGENTIC_TRIAGE_INSTALL_DIR: installDir,
         CLAGENTIC_TRIAGE_SYSTEMD_UNIT_DIR: unitDir,
         CLAGENTIC_TRIAGE_RUN_USER: 'clagentic-triage-test',
@@ -614,6 +622,7 @@ describe('deploy/install.sh — bounded restart + identity guard on the rendered
     // `getent` is missing from the child's PATH, not bash itself.
     const negativeResult = spawnSync(BASH_BIN, [INSTALL_SH], {
       env: {
+        CLAGENTIC_TRIAGE_BIN_DIR: BIN_DIR,
         CLAGENTIC_TRIAGE_INSTALL_DIR: installDir,
         CLAGENTIC_TRIAGE_SYSTEMD_UNIT_DIR: unitDir,
         CLAGENTIC_TRIAGE_RUN_USER: 'clagentic-triage-test',
@@ -641,6 +650,7 @@ describe('deploy/install.sh — bounded restart + identity guard on the rendered
     // Positive path: getent present (via makeFakeSystem's stub).
     const positiveResult = runInstall(
       {
+        CLAGENTIC_TRIAGE_BIN_DIR: BIN_DIR,
         CLAGENTIC_TRIAGE_INSTALL_DIR: installDir,
         CLAGENTIC_TRIAGE_SYSTEMD_UNIT_DIR: unitDir,
         CLAGENTIC_TRIAGE_RUN_USER: 'clagentic-triage-test',
@@ -689,6 +699,7 @@ describe('deploy/install.sh — bounded restart + identity guard on the rendered
     const result = spawnSync(BASH_BIN, [INSTALL_SH], {
       cwd: caseDir,
       env: {
+        CLAGENTIC_TRIAGE_BIN_DIR: BIN_DIR,
         CLAGENTIC_TRIAGE_INSTALL_DIR: installDir,
         CLAGENTIC_TRIAGE_SYSTEMD_UNIT_DIR: unitDir,
         CLAGENTIC_TRIAGE_RUN_USER: 'clagentic-triage-test',
@@ -733,6 +744,7 @@ describe('deploy/install.sh — bounded restart + identity guard on the rendered
 
     const result = runInstall(
       {
+        CLAGENTIC_TRIAGE_BIN_DIR: BIN_DIR,
         CLAGENTIC_TRIAGE_INSTALL_DIR: installDir,
         CLAGENTIC_TRIAGE_SYSTEMD_UNIT_DIR: unitDir,
         CLAGENTIC_TRIAGE_RUN_USER: 'clagentic-triage-test',
@@ -801,6 +813,7 @@ describe('deploy/install.sh — bounded restart + identity guard on the rendered
 
     const result = runInstall(
       {
+        CLAGENTIC_TRIAGE_BIN_DIR: BIN_DIR,
         CLAGENTIC_TRIAGE_INSTALL_DIR: installDir,
         CLAGENTIC_TRIAGE_SYSTEMD_UNIT_DIR: unitDir,
         CLAGENTIC_TRIAGE_RUN_USER: 'clagentic-triage-test',
@@ -872,6 +885,7 @@ describe('deploy/install.sh — bounded restart + identity guard on the rendered
 
     const result = runInstall(
       {
+        CLAGENTIC_TRIAGE_BIN_DIR: BIN_DIR,
         CLAGENTIC_TRIAGE_INSTALL_DIR: installDir,
         CLAGENTIC_TRIAGE_SYSTEMD_UNIT_DIR: unitDir,
         CLAGENTIC_TRIAGE_RUN_USER: 'clagentic-triage-test',
@@ -906,6 +920,7 @@ describe('deploy/install.sh — bounded restart + identity guard on the rendered
 
     const result = runInstall(
       {
+        CLAGENTIC_TRIAGE_BIN_DIR: BIN_DIR,
         CLAGENTIC_TRIAGE_INSTALL_DIR: installDir,
         CLAGENTIC_TRIAGE_SYSTEMD_UNIT_DIR: unitDir,
         CLAGENTIC_TRIAGE_RUN_USER: 'clagentic-triage-test',
@@ -995,6 +1010,7 @@ exit 0
 
     const result = spawnSync(BASH_BIN, [INSTALL_SH], {
       env: {
+        CLAGENTIC_TRIAGE_BIN_DIR: BIN_DIR,
         CLAGENTIC_TRIAGE_INSTALL_DIR: installDir,
         CLAGENTIC_TRIAGE_SKIP_SYSTEMD: '1',
         CLAGENTIC_TRIAGE_SKIP_NPM_CI: '1',
@@ -1034,6 +1050,7 @@ exit 0
 
     const result = runInstall(
       {
+        CLAGENTIC_TRIAGE_BIN_DIR: BIN_DIR,
         CLAGENTIC_TRIAGE_INSTALL_DIR: installDir,
         CLAGENTIC_TRIAGE_SYSTEMD_UNIT_DIR: unitDir,
         CLAGENTIC_TRIAGE_RUN_USER: 'clagentic-triage-test',

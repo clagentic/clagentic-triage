@@ -66,6 +66,7 @@ RUN_GROUP="${CLAGENTIC_TRIAGE_RUN_GROUP:-clagentic-triage}"
 SYSTEMD_UNIT_DIR="${CLAGENTIC_TRIAGE_SYSTEMD_UNIT_DIR:-/etc/systemd/system}"
 ENV_FILE="${CLAGENTIC_TRIAGE_ENV_FILE:-/etc/clagentic-triage/triage.env}"
 NODE_BIN="${CLAGENTIC_TRIAGE_NODE_BIN:-/usr/bin/node}"
+BIN_DIR="${CLAGENTIC_TRIAGE_BIN_DIR:-/usr/local/bin}"
 # GitHub App private key file path (lr-4f59b5). Rendered into the unit's
 # EnvironmentFile-adjacent Environment= line so a fresh install supports
 # GitHub App auth via a mounted/deployed key file without a manual ExecStart
@@ -151,6 +152,56 @@ _provision_run_identity() {
     fi
 
     _log "run identity verified: user=${RUN_USER} group=${RUN_GROUP}"
+}
+
+# _sed_escape_replacement — escape a value for safe use as a sed `s#...#X#`
+# replacement (X = this function's output). sed's replacement text treats
+# '&' (whole match), backslash (escape introducer, e.g. '\1'), and the
+# delimiter itself ('#', used throughout this script's sed invocations) as
+# special — an unescaped occurrence of any of these in a substituted value
+# (e.g. an install path or env-driven config value containing one of these
+# characters) corrupts the render instead of being inserted literally.
+# Escape backslash first so the escaping backslashes just-added for '&'/'#'
+# are not themselves re-escaped.
+_sed_escape_replacement() {
+    printf '%s' "$1" | sed -e 's/\\/\\\\/g' -e 's/&/\\\&/g' -e 's/#/\\#/g'
+}
+
+# ---------------------------------------------------------------------------
+# _install_command — put `clagentic-triage` in BIN_DIR (DD-022). The command is
+# run as root, so it is written by this (installing) user beside the target and
+# renamed over it: a symbolic link there is replaced, never written through. A
+# file there without the mark of ours is left alone and the install goes on.
+# ---------------------------------------------------------------------------
+_COMMAND_MARK="# clagentic-triage:command"
+
+_install_command() {
+    local _tmpl="${INSTALL_DIR}/deploy/clagentic-triage-command.template"
+    local _target="${BIN_DIR}/clagentic-triage"
+    if [ ! -f "${_tmpl}" ]; then
+        _log "no command template in this checkout; no command installed"
+        return 0
+    fi
+    if [ ! -L "${_target}" ] && [ -e "${_target}" ] \
+        && ! { [ -f "${_target}" ] && grep -qxF -- "${_COMMAND_MARK}" "${_target}"; }; then
+        _log "leaving ${_target} alone: it is not a command of clagentic-triage; no command installed"
+        return 0
+    fi
+
+    local _name _value _tmp
+    local -a _edits=()
+    for _name in INSTALL_DIR RUN_USER RUN_GROUP NODE_BIN ENV_FILE GITHUB_APP_PRIVATE_KEY_FILE; do
+        # %q: each value lands in a script that root runs.
+        printf -v _value '%q' "${!_name}"
+        _edits+=(-e "s#@@${_name}@@#$(_sed_escape_replacement "${_value}")#g")
+    done
+
+    _log "installing command ${_target}"
+    mkdir -p "${BIN_DIR}"
+    _tmp="$(mktemp "${BIN_DIR}/.clagentic-triage.XXXXXX")"
+    sed "${_edits[@]}" "${_tmpl}" > "${_tmp}"
+    chmod 0755 "${_tmp}"
+    mv -fT "${_tmp}" "${_target}"
 }
 
 # ---------------------------------------------------------------------------
@@ -292,6 +343,10 @@ else
             exit 1
             ;;
     esac
+
+    # Before the checkout is handed to the service user below, so the template
+    # is read while git sync has just written it.
+    _install_command
 fi
 
 if [ "${SKIP_NPM_CI}" = "1" ]; then
@@ -328,19 +383,6 @@ _github_app_key_file_env_line=""
 if [ -n "${GITHUB_APP_PRIVATE_KEY_FILE}" ]; then
     _github_app_key_file_env_line="Environment=CLAGENTIC_TRIAGE_GITHUB_APP_PRIVATE_KEY_FILE=${GITHUB_APP_PRIVATE_KEY_FILE}"
 fi
-
-# _sed_escape_replacement — escape a value for safe use as a sed `s#...#X#`
-# replacement (X = this function's output). sed's replacement text treats
-# '&' (whole match), backslash (escape introducer, e.g. '\1'), and the
-# delimiter itself ('#', used throughout this script's sed invocations) as
-# special — an unescaped occurrence of any of these in a substituted value
-# (e.g. an install path or env-driven config value containing one of these
-# characters) corrupts the render instead of being inserted literally.
-# Escape backslash first so the escaping backslashes just-added for '&'/'#'
-# are not themselves re-escaped.
-_sed_escape_replacement() {
-    printf '%s' "$1" | sed -e 's/\\/\\\\/g' -e 's/&/\\\&/g' -e 's/#/\\#/g'
-}
 
 _render_template() {
     # $1 = template path, $2 = output path
