@@ -27,7 +27,21 @@
  * applies `awaiting-release`. See docs/DESIGN-DECISIONS.md (this task's DD entry).
  */
 
+import { createHash } from 'node:crypto';
+
 import { applyStatus } from './status_transition.js';
+import {
+  loadRecord,
+  saveRecord,
+  ensureRepo,
+  itemKey,
+  openItemKey,
+  markDone,
+  markFailed,
+  isWaiting,
+  pruneOpenRetries,
+  advanceSince,
+} from './lifecycle_state.js';
 import { parse_closing_keyword_refs, is_repo_in_watch_scope } from './adapters/github.js';
 
 /**
@@ -329,7 +343,7 @@ export async function applyReleaseTransition(config, adapter, releaseEvent) {
 }
 
 // ---------------------------------------------------------------------------
-// Lifecycle cycle runner with rate-limit backoff (lr-b3a052)
+// Lifecycle cycle runner with rate-limit backoff and a record of work done
 // ---------------------------------------------------------------------------
 
 /**
@@ -358,52 +372,80 @@ function _parseBackoffHintMs(message) {
 }
 
 /**
- * Create a fresh rate-limit backoff state object for a lifecycle poll loop.
- * Callers (cli.js's cmdWatch/cmdRun) own one instance for the process
- * lifetime and pass it into every `runLifecycleCycle` call so a rate-limit
- * hit in one cycle suppresses further GraphQL calls across *subsequent*
- * cycles too — not just the remainder of the cycle that hit it.
+ * Create the state of a lifecycle poll loop. Callers (cli.js's cmdWatch/cmdRun)
+ * own one instance for the process lifetime and pass it into every
+ * `runLifecycleCycle` call.
  *
- * Also carries `seenOpenPrs` (repo#number -> last-processed updated_at), the
- * call-volume-reduction half of lr-b3a052: an open PR whose `updated_at` has
- * not changed since the last cycle that already routed it gets no fresh
- * `get_pr_closing_issues` GraphQL call — nothing on GitHub could have changed
- * its closing-issue set or draft state since then, so re-querying is pure
- * budget waste. Bounded by GitHub's own open-PR count per repo; entries are
- * never actively evicted for a still-open PR (re-querying resumes the moment
- * `updated_at` changes, e.g. a new commit, comment, or review), and a
- * PR that merges/closes leaves list_open_prs's result set entirely, so its
- * entry simply stops being read (harmless if a caller cared enough to
- * evict it, but not required for correctness).
+ * `backoffUntilMs` suppresses calls after a rate-limit answer. `seenOpenPrs`
+ * (repo#number -> last-processed updated_at) skips an open PR that has not
+ * changed; it is deliberately kept in memory only. `record` holds what was done
+ * with merged PRs and releases (src/lifecycle_state.js), loaded from
+ * `config.lifecycle_state` on the first cycle.
  *
- * @returns {{ backoffUntilMs: number, seenOpenPrs: Map<string, string> }}
+ * @returns {{ backoffUntilMs: number, seenOpenPrs: Map<string, string>, record: object|null }}
  */
 export function createLifecycleBackoffState() {
-  return { backoffUntilMs: 0, seenOpenPrs: new Map() };
+  return { backoffUntilMs: 0, seenOpenPrs: new Map(), record: null };
+}
+
+/** Digest of the issues a release's notes close, so an edit that changes them is seen. */
+function _releaseDigest(event) {
+  const { sameRepoRefs, crossRepoRefs } = parse_closing_keyword_refs(event.body, event.repo);
+  const refs = [...sameRepoRefs, ...crossRepoRefs].map((r) => `${r.owner}/${r.repo}#${r.number}`).sort();
+  return createHash('sha256').update(JSON.stringify(refs)).digest('hex');
+}
+
+/** What `done` holds for a finished item. */
+function _doneValue(event) {
+  return event.type === 'release' ? _releaseDigest(event) : (event.metadata?.merged_at ?? '');
+}
+
+/** True for a listed merged PR or release that needs no call. */
+function _isFinished(rec, event) {
+  const key = itemKey(event);
+  if (event.type === 'release') {
+    return rec.done[key] === _releaseDigest(event);
+  }
+  return Object.hasOwn(rec.done, key) || Date.parse(event.metadata?.merged_at) < Date.parse(rec.since);
+}
+
+function _publishedMs(event) {
+  return Date.parse(event.metadata?.published_at ?? event.created_at);
+}
+
+function _oldestFirst(events, timeOf) {
+  return [...events].sort((a, b) => (timeOf(a) || 0) - (timeOf(b) || 0));
 }
 
 /**
- * Run one lifecycle poll cycle: route every merged PR / release / open PR
- * event through `routeEvent`-equivalent dispatch, with cross-cycle rate-limit
- * backoff (lr-b3a052).
+ * Take the releases published before a repo's first run as done, without a
+ * call. Returns how many per repo.
+ */
+function _baselineReleases(releases, recordFor) {
+  const taken = new Map();
+  for (const event of releases) {
+    const rec = recordFor(event.repo);
+    const key = itemKey(event);
+    if (!Object.hasOwn(rec.done, key) && _publishedMs(event) < Date.parse(rec.baseline)) {
+      markDone(rec, key, _releaseDigest(event));
+      taken.set(event.repo, (taken.get(event.repo) ?? 0) + 1);
+    }
+  }
+  return taken;
+}
+
+/**
+ * Run one lifecycle poll cycle: route each merged PR and published release once,
+ * and each open PR when it has changed, through `routeFn`.
  *
- * Root cause this addresses: `get_pr_closing_issues` (GraphQL) was called
- * once per open PR, every poll cycle, unconditionally and forever for as
- * long as a PR stayed open (list_open_prs has no `since` filter by design —
- * every still-open PR is safe-but-costly to re-observe every cycle). Once
- * the installation's GraphQL budget was exhausted, each subsequent cycle
- * immediately retried the same calls with no memory of the failure,
- * re-asserting exhaustion every reset window — a self-sustaining retry storm
- * layered on top of whatever real-traffic load contributed to the first
- * exhaustion.
+ * What was done is recorded per repo and kept across restarts, so a merged PR or
+ * release costs its calls once (DD-019). A first run for a repo looks back 24
+ * hours only. Items are routed oldest first: merged PRs, releases, open PRs.
  *
- * `state.backoffUntilMs` persists across calls (caller passes the same state
- * object every cycle): once any event in a cycle throws a `rate_limited`
- * AdapterError, this function stops routing further events for the *rest of
- * that cycle* (avoids burning remaining budget on calls that will also fail)
- * and skips routing entirely on every subsequent call until the backoff
- * window elapses, honoring the reset/Retry-After hint parsed from the error
- * message when present, else a conservative 1-hour default.
+ * A `rate_limited` error stops the cycle and suppresses further ones until the
+ * window named by the error (else 1 hour) elapses. Any other error puts that
+ * one item into retry with a growing wait, and the others go on. The record is
+ * written before the cycle ends on every path.
  *
  * @param {object} config
  * @param {object} adapter - source adapter (must implement list_lifecycle_events
@@ -412,75 +454,118 @@ export function createLifecycleBackoffState() {
  *   - event router (cli.js's `routeEvent`); injected rather than imported to
  *     avoid a lifecycle.js -> cli.js import (cli.js already imports
  *     lifecycle.js — a reverse import would cycle).
- * @param {{ backoffUntilMs: number, seenOpenPrs: Map<string,string> }} state
- *   - mutable backoff + dedup state, one instance per process, shared across
- *     calls (see createLifecycleBackoffState)
+ * @param {ReturnType<typeof createLifecycleBackoffState>} state - mutable, one
+ *   instance per process, shared across calls
  * @returns {Promise<{
  *   merged_prs: number, releases: number, open_prs: number,
- *   open_prs_skipped_unchanged: number, applied: number,
- *   skipped_backoff: boolean, rate_limited: boolean,
- * }>}
+ *   open_prs_skipped_unchanged: number, already_done: number, failed: number,
+ *   applied: number, skipped_backoff: boolean, rate_limited: boolean,
+ * }>} merged_prs and releases count the items routed in this cycle
  */
 export async function runLifecycleCycle(config, adapter, routeFn, state) {
-  const now = Date.now();
-  if (now < state.backoffUntilMs) {
-    return {
-      merged_prs: 0,
-      releases: 0,
-      open_prs: 0,
-      open_prs_skipped_unchanged: 0,
-      applied: 0,
-      skipped_backoff: true,
-      rate_limited: false,
-    };
-  }
-
-  const { mergedPrs, releases, openPrs = [] } = await adapter.list_lifecycle_events(config);
-
-  // Call-volume reduction (lr-b3a052): drop open PRs already routed at their
-  // current updated_at — see createLifecycleBackoffState's docblock. Merged
-  // PRs and releases are not deduped here: list_merged_prs/list_releases
-  // already bound their own result sets (since-filter / small per-repo
-  // count), and applyMergeTransition/applyReleaseTransition are one-shot by
-  // nature (a PR merges once), so they carry none of open PRs' "same item,
-  // every cycle, forever" cost.
-  const dedupedOpenPrs = openPrs.filter((event) => {
-    const key = `${event.repo}#${event.number}`;
-    const lastSeenUpdatedAt = state.seenOpenPrs.get(key);
-    return lastSeenUpdatedAt !== event.metadata?.updated_at;
-  });
-  const skippedUnchangedCount = openPrs.length - dedupedOpenPrs.length;
-
-  let appliedCount = 0;
-  let rateLimited = false;
-
-  for (const event of [...mergedPrs, ...releases, ...dedupedOpenPrs]) {
-    try {
-      const result = await routeFn(config, event, adapter);
-      if (result.applied) {
-        appliedCount += 1;
-      }
-      if (event.type === 'pr' && openPrs.includes(event)) {
-        state.seenOpenPrs.set(`${event.repo}#${event.number}`, event.metadata?.updated_at);
-      }
-    } catch (e) {
-      if (e?.code === 'rate_limited') {
-        const hintMs = _parseBackoffHintMs(e.message);
-        state.backoffUntilMs = Date.now() + (hintMs ?? DEFAULT_RATE_LIMIT_BACKOFF_MS);
-        rateLimited = true;
-        break; // stop burning remaining budget on calls that will also fail
-      }
-      throw e;
-    }
-  }
-
-  return {
-    merged_prs: mergedPrs.length,
-    releases: releases.length,
-    open_prs: openPrs.length,
-    open_prs_skipped_unchanged: skippedUnchangedCount,
-    applied: appliedCount,
+  const result = {
+    merged_prs: 0,
+    releases: 0,
+    open_prs: 0,
+    open_prs_skipped_unchanged: 0,
+    already_done: 0,
+    failed: 0,
+    applied: 0,
     skipped_backoff: false,
-    rate_limited: rateLimited,
+    rate_limited: false,
   };
+  if (Date.now() < state.backoffUntilMs) {
+    return { ...result, skipped_backoff: true };
+  }
+
+  state.record ??= await loadRecord(config.lifecycle_state);
+  const newRepos = new Set();
+  const recordFor = (repo) => {
+    const { rec, created } = ensureRepo(state.record, repo, Date.now());
+    if (created) {
+      newRepos.add(repo);
+    }
+    return rec;
+  };
+
+  const { mergedPrs, releases, openPrs = [] } = await adapter.list_lifecycle_events(
+    config,
+    (repo) => recordFor(repo).since,
+  );
+
+  const baselined = _baselineReleases(releases, recordFor);
+  for (const repo of new Set([...newRepos, ...baselined.keys()])) {
+    console.log(
+      `[lifecycle] first run: repo=${repo} since=${recordFor(repo).baseline} ` +
+      `older_releases_taken_as_done=${baselined.get(repo) ?? 0} (merged PRs before since are not looked at)`,
+    );
+  }
+
+  const changedOpenPrs = openPrs.filter(
+    (event) => state.seenOpenPrs.get(`${event.repo}#${event.number}`) !== event.metadata?.updated_at,
+  );
+  result.open_prs = openPrs.length;
+  result.open_prs_skipped_unchanged = openPrs.length - changedOpenPrs.length;
+
+  const items = [
+    ..._oldestFirst(mergedPrs, (e) => Date.parse(e.metadata?.merged_at)),
+    ..._oldestFirst(releases, _publishedMs),
+    ...changedOpenPrs,
+  ];
+  const openSet = new Set(openPrs);
+
+  try {
+    for (const event of items) {
+      const isOpen = openSet.has(event);
+      const rec = recordFor(event.repo);
+      const key = isOpen ? openItemKey(event) : itemKey(event);
+
+      if (!isOpen && _isFinished(rec, event)) {
+        result.already_done += 1;
+        continue;
+      }
+      if (isWaiting(rec, key, Date.now())) {
+        continue;
+      }
+
+      try {
+        const routed = await routeFn(config, event, adapter);
+        if (routed.applied) {
+          result.applied += 1;
+        }
+        if (isOpen) {
+          state.seenOpenPrs.set(`${event.repo}#${event.number}`, event.metadata?.updated_at);
+          delete rec.retry[key];
+        } else {
+          markDone(rec, key, _doneValue(event));
+          result[event.type === 'release' ? 'releases' : 'merged_prs'] += 1;
+        }
+      } catch (e) {
+        if (e?.code === 'rate_limited') {
+          const hintMs = _parseBackoffHintMs(e.message);
+          state.backoffUntilMs = Date.now() + (hintMs ?? DEFAULT_RATE_LIMIT_BACKOFF_MS);
+          result.rate_limited = true;
+          break; // stop burning remaining budget on calls that will also fail
+        }
+        const at = event.type === 'pr' && !isOpen ? event.metadata?.merged_at : undefined;
+        const waitMs = markFailed(rec, key, at, Date.now());
+        result.failed += 1;
+        console.warn(
+          `[lifecycle] ${event.id} failed (attempt ${rec.retry[key].attempts}), ` +
+          `retrying in ${waitMs / 1000}s: ${e.message}`,
+        );
+      }
+    }
+  } finally {
+    for (const [repo, rec] of Object.entries(state.record.repos)) {
+      const listed = mergedPrs.filter((e) => e.repo === repo);
+      if (listed.length > 0) {
+        advanceSince(rec, listed);
+      }
+      pruneOpenRetries(rec, new Set(openPrs.filter((e) => e.repo === repo).map(openItemKey)));
+    }
+    await saveRecord(state.record);
+  }
+
+  return result;
 }

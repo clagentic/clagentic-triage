@@ -8,8 +8,11 @@
  *   - the single-status invariant on both transitions
  */
 
-import { describe, it } from 'node:test';
+import { describe, it, beforeEach, afterEach, mock } from 'node:test';
 import assert from 'node:assert/strict';
+import { mkdtemp, readFile, writeFile, readdir, symlink, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 
 import {
   isMergedToDefaultBranch,
@@ -18,7 +21,10 @@ import {
   createLifecycleBackoffState,
   runLifecycleCycle,
 } from '../src/lifecycle.js';
-import { AdapterError } from '../src/adapters/github.js';
+import * as githubAdapter from '../src/adapters/github.js';
+import { routeEvent, main } from '../src/cli.js';
+
+const { AdapterError } = githubAdapter;
 
 function makeConfig(overrides = {}) {
   return {
@@ -514,21 +520,325 @@ describe('runLifecycleCycle', () => {
     assert.ok(state.backoffUntilMs <= before + oneHourMs + 1000);
   });
 
-  it('re-throws a non-rate-limited error rather than treating it as a backoff signal', async () => {
+  it('puts a non-rate-limited failure into retry and routes the other items', async () => {
     const config = makeConfig();
-    const adapter = makeCycleAdapter({ openPrs: [makeOpenPrEvent()] });
+    const adapter = makeCycleAdapter({ openPrs: [makeOpenPrEvent({ number: 1 }), makeOpenPrEvent({ number: 2 })] });
     const state = createLifecycleBackoffState();
-    const routeFn = async () => {
-      throw new AdapterError('something else went wrong', 'forbidden');
+    const routed = [];
+    const routeFn = async (_cfg, event) => {
+      routed.push(event.number);
+      if (event.number === 1) {
+        throw new AdapterError('something else went wrong', 'forbidden');
+      }
+      return { applied: false };
     };
 
-    await assert.rejects(
-      () => runLifecycleCycle(config, adapter, routeFn, state),
-      (err) => {
-        assert.equal(err.code, 'forbidden');
-        return true;
-      },
-    );
+    const result = await runLifecycleCycle(config, adapter, routeFn, state);
+
+    assert.deepEqual(routed, [1, 2]);
+    assert.equal(result.failed, 1);
     assert.equal(state.backoffUntilMs, 0);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// The sweep's record of work done (DD-019): the real adapter module and the
+// real routeEvent against a stubbed global fetch that counts requests by kind.
+// ---------------------------------------------------------------------------
+
+const HOUR = 60 * 60 * 1000;
+const ago = (hours) => new Date(Date.now() - hours * HOUR).toISOString();
+
+function rawPr(number, mergedAt, updatedAt = mergedAt) {
+  return { number, body: '', merged_at: mergedAt, updated_at: updatedAt, base: { ref: 'main' }, user: { login: 'someone' } };
+}
+
+function rawRelease(id, publishedAt, body) {
+  return { id, tag_name: `v${id}`, draft: false, body, published_at: publishedAt };
+}
+
+/** Every merged PR N closes issue 1000+N. */
+function makeGitHub({ pulls = [], releases = [] } = {}) {
+  const github = { pulls, releases, asked: [], counts: {}, onClosingIssues: null };
+  const count = (kind) => { github.counts[kind] = (github.counts[kind] ?? 0) + 1; };
+  const json = (body, status = 200, headers = {}) => new Response(JSON.stringify(body), { status, headers });
+
+  github.fetch = async (url, init = {}) => {
+    const { pathname, searchParams } = new URL(url);
+    const method = init.method ?? 'GET';
+    if (pathname === '/graphql') {
+      const { number } = JSON.parse(init.body).variables;
+      count('graphql');
+      github.asked.push(number);
+      const override = github.onClosingIssues?.(number);
+      if (override) {
+        return json(...override);
+      }
+      const node = { number: 1000 + number, repository: { owner: { login: 'owner' }, name: 'repo' } };
+      return json({ data: { repository: { pullRequest: { closingIssuesReferences: { nodes: [node] } } } } });
+    }
+    if (pathname === '/repos/owner/repo') {
+      return json({ default_branch: 'main' });
+    }
+    if (pathname === '/repos/owner/repo/releases') {
+      return json(github.releases);
+    }
+    if (pathname === '/repos/owner/repo/pulls') {
+      if (searchParams.get('state') === 'open') {
+        return json([]);
+      }
+      count('pullsPage');
+      const page = Number(searchParams.get('page') ?? 1);
+      const sorted = [...github.pulls].sort((a, b) => Date.parse(b.updated_at) - Date.parse(a.updated_at));
+      const next = new URL(url);
+      next.searchParams.set('page', String(page + 1));
+      const headers = sorted.length > page * 100 ? { Link: `<${next}>; rel="next"` } : {};
+      return json(sorted.slice((page - 1) * 100, page * 100), 200, headers);
+    }
+    if (pathname.startsWith('/repos/owner/repo/issues/')) {
+      if (method === 'GET') {
+        count('issueRead');
+        return json({ labels: [] });
+      }
+      count(method === 'PATCH' ? 'close' : pathname.endsWith('/comments') ? 'comment' : 'label');
+      return json({});
+    }
+    throw new Error(`unexpected request: ${method} ${url}`);
+  };
+  return github;
+}
+
+describe('runLifecycleCycle — record of work done', () => {
+  let dir;
+  let realFetch;
+
+  beforeEach(async () => {
+    dir = await mkdtemp(join(tmpdir(), 'lifecycle-state-'));
+    realFetch = globalThis.fetch;
+  });
+
+  afterEach(async () => {
+    globalThis.fetch = realFetch;
+    mock.restoreAll();
+    mock.timers.reset();
+    await rm(dir, { recursive: true, force: true });
+  });
+
+  const stateFile = () => join(dir, 'state.json');
+  const readState = async () => JSON.parse(await readFile(stateFile(), 'utf8')).repos['owner/repo'];
+  const writeState = (rec) =>
+    writeFile(stateFile(), JSON.stringify({ version: 1, repos: { 'owner/repo': { done: {}, retry: {}, ...rec } } }));
+
+  function setup(data, overrides = {}) {
+    const github = makeGitHub(data);
+    globalThis.fetch = github.fetch;
+    const config = makeConfig({ github_token: () => 'test-token', lifecycle_state: stateFile(), ...overrides });
+    const cycle = (state) => runLifecycleCycle(config, githubAdapter, routeEvent, state);
+    return { github, cycle };
+  }
+
+  const later = (ms) => mock.timers.setTime(Date.now() + ms);
+  const quiet = () => ['log', 'warn', 'error'].map((name) => mock.method(console, name, () => {}));
+
+  it('AC1: asks nothing about merged PRs and releases that are done', async (t) => {
+    quiet();
+    const { github, cycle } = setup({
+      pulls: [rawPr(1, ago(3)), rawPr(2, ago(2))],
+      releases: [rawRelease(5, ago(1), 'Closes #42')],
+    });
+    await cycle(createLifecycleBackoffState());
+    github.counts = {};
+
+    const result = await cycle(createLifecycleBackoffState());
+
+    t.diagnostic(`AC1 second cycle requests: ${JSON.stringify(github.counts)}`);
+    assert.deepEqual(github.counts, { pullsPage: 1 });
+    assert.deepEqual([result.merged_prs, result.releases, result.already_done], [0, 0, 3]);
+  });
+
+  it('AC2: a first run leaves everything older than 24 hours alone', async (t) => {
+    const [log] = quiet();
+    const { github, cycle } = setup({
+      pulls: [rawPr(9999, ago(1)), ...Array.from({ length: 478 }, (_, i) => rawPr(i + 1, ago(30 + i)))],
+      releases: Array.from({ length: 65 }, (_, i) => rawRelease(i + 1, ago(30 + i), `Closes #${i + 1}`)),
+    });
+
+    const result = await cycle(createLifecycleBackoffState());
+
+    t.diagnostic(`AC2 first cycle requests: ${JSON.stringify(github.counts)}`);
+    assert.deepEqual(github.asked, [9999]);
+    assert.deepEqual(github.counts, { pullsPage: 1, graphql: 1, issueRead: 1, label: 1 });
+    assert.deepEqual([result.merged_prs, result.releases, result.already_done], [1, 0, 65]);
+    assert.match(log.mock.calls[0].arguments[0], /repo=owner\/repo since=\S+ older_releases_taken_as_done=65/);
+  });
+
+  it('AC3: after a stop, routes each PR merged since the record once, past 500 closed ones', async () => {
+    quiet();
+    const { github, cycle } = setup({ pulls: [rawPr(1, ago(30)), rawPr(2, ago(10))] });
+    await cycle(createLifecycleBackoffState());
+    assert.deepEqual(github.asked, [2]);
+
+    mock.timers.enable({ apis: ['Date'], now: Date.now() + 240 * HOUR });
+    github.pulls.push(rawPr(3, ago(200)), rawPr(4, ago(199)));
+    for (let n = 100; n < 700; n += 1) {
+      github.pulls.push(rawPr(n, null, ago(n / 10)));
+    }
+
+    await cycle(createLifecycleBackoffState());
+    await cycle(createLifecycleBackoffState());
+
+    assert.deepEqual(github.asked, [2, 3, 4]);
+    // since has moved to 24 hours before the newest merge, so 1 and 2 are dropped.
+    assert.deepEqual(Object.keys((await readState()).done), ['3', '4']);
+  });
+
+  for (const newProcess of [false, true]) {
+    it(`AC4: resumes after a rate limit without asking again (new process: ${newProcess})`, async () => {
+      quiet();
+      mock.timers.enable({ apis: ['Date'], now: Date.now() });
+      const { github, cycle } = setup({ pulls: [rawPr(1, ago(3)), rawPr(2, ago(2)), rawPr(3, ago(1))] });
+      github.onClosingIssues = (n) =>
+        n === 2 ? [{ errors: [{ type: 'RATE_LIMITED', message: 'slow down' }] }, 200, { 'Retry-After': '30' }] : null;
+      const state = createLifecycleBackoffState();
+
+      const limited = await cycle(state);
+      assert.equal(limited.rate_limited, true);
+      assert.deepEqual(Object.keys((await readState()).done), ['1']);
+
+      github.onClosingIssues = null;
+      later(31_000);
+      await cycle(newProcess ? createLifecycleBackoffState() : state);
+
+      assert.deepEqual(github.asked, [1, 2, 2, 3]);
+    });
+  }
+
+  it('AC5: one failing PR waits alone and holds since back', async () => {
+    quiet();
+    mock.timers.enable({ apis: ['Date'], now: Date.now() });
+    const failedAt = ago(80);
+    await writeState({ since: ago(100), baseline: ago(100) });
+    const { github, cycle } = setup({ pulls: [rawPr(1, ago(90)), rawPr(2, failedAt), rawPr(3, ago(1))] });
+    github.onClosingIssues = (n) => (n === 2 ? [{ message: 'boom' }, 500] : null);
+    const state = createLifecycleBackoffState();
+
+    const first = await cycle(state);
+    assert.deepEqual([first.merged_prs, first.failed], [2, 1]);
+    assert.equal((await readState()).since, failedAt);
+
+    await cycle(state);
+    assert.deepEqual(github.asked, [1, 2, 3]);
+
+    later(61_000);
+    await cycle(createLifecycleBackoffState());
+    assert.deepEqual(github.asked, [1, 2, 3, 2]);
+    assert.equal((await readState()).retry['2'].attempts, 2);
+  });
+
+  it('AC6: routes a done release again once its notes name another issue', async () => {
+    quiet();
+    const { github, cycle } = setup({ releases: [rawRelease(5, ago(1), 'Closes #42')] });
+    const state = createLifecycleBackoffState();
+    await cycle(state);
+
+    github.releases = [rawRelease(5, ago(1), 'Closes #42\nFixes #43')];
+    const edited = await cycle(state);
+    const after = await cycle(state);
+
+    assert.deepEqual([edited.releases, after.releases, github.counts.close], [1, 0, 3]);
+  });
+
+  it('AC9: keeps a malformed record file aside and goes on', async () => {
+    const [, , error] = quiet();
+    await writeFile(stateFile(), '{"version":1,"repos":');
+    const { github, cycle } = setup({ pulls: [rawPr(1, ago(1))] });
+
+    await cycle(createLifecycleBackoffState());
+
+    const kept = (await readdir(dir)).find((name) => name.startsWith('state.json.corrupt-'));
+    assert.equal(await readFile(join(dir, kept), 'utf8'), '{"version":1,"repos":');
+    assert.match(error.mock.calls[0].arguments[0], /is unusable/);
+    assert.deepEqual(github.asked, [1]);
+  });
+
+  it('AC9: remembers in memory when the record file cannot be written', async () => {
+    const [, , error] = quiet();
+    await symlink(join(dir, 'gone'), join(dir, 'dangling'));
+    const { github, cycle } = setup(
+      { pulls: [rawPr(1, ago(1))] },
+      { lifecycle_state: join(dir, 'dangling', 'state.json') },
+    );
+    const state = createLifecycleBackoffState();
+
+    await cycle(state);
+    await cycle(state);
+
+    assert.match(error.mock.calls[0].arguments[0], /could not be written/);
+    assert.deepEqual(github.asked, [1]);
+  });
+
+  it('AC7: watch never runs two cycles at once, and one that threw is followed by the next', async (t) => {
+    const configPath = join(dir, 'config.json');
+    await writeFile(configPath, JSON.stringify({ source: { adapter: 'github', repos: ['owner/repo'] } }));
+    globalThis.fetch = async () => new Response('{}');
+    // Keep the CLI away from this machine's own config, env file and state.
+    const { HOME, CLAGENTIC_TRIAGE_ENV_FILE } = process.env;
+    process.env.HOME = dir;
+    delete process.env.CLAGENTIC_TRIAGE_ENV_FILE;
+    t.after(() => {
+      process.env.HOME = HOME;
+      if (CLAGENTIC_TRIAGE_ENV_FILE !== undefined) {
+        process.env.CLAGENTIC_TRIAGE_ENV_FILE = CLAGENTIC_TRIAGE_ENV_FILE;
+      }
+    });
+    const lines = [];
+    for (const stream of [process.stdout, process.stderr]) {
+      const write = stream.write.bind(stream);
+      mock.method(stream, 'write', (chunk, ...rest) =>
+        (String(chunk).startsWith('[clagentic') ? lines.push(String(chunk)) > 0 : write(chunk, ...rest)));
+    }
+    mock.method(process, 'exit', () => {});
+    mock.timers.enable({ apis: ['setTimeout'] });
+    const flush = async () => {
+      for (let i = 0; i < 20; i += 1) {
+        await new Promise((resolve) => setImmediate(resolve));
+      }
+    };
+    let started = 0;
+    let release = null;
+    const adapter = {
+      async list_events() {
+        started += 1;
+        if (started === 2) {
+          await new Promise((_, reject) => { release = () => reject(new Error('cycle failed')); });
+        }
+        return [];
+      },
+      async list_issues_by_label() {
+        return [];
+      },
+    };
+    const handlers = process.listeners('SIGINT');
+
+    await main(['node', 'cli', 'watch', '--config', configPath, '--interval', '1'], {
+      loadAdapter: async () => adapter,
+    });
+    mock.timers.tick(1000);
+    await flush();
+    mock.timers.tick(10_000);
+    await flush();
+    assert.equal(started, 2, 'no cycle starts beside a running one');
+
+    release();
+    await flush();
+    mock.timers.tick(1000);
+    await flush();
+    assert.equal(started, 3);
+    assert.ok(lines.some((line) => line.includes('cycle error: cycle failed')));
+
+    for (const handler of process.listeners('SIGINT').filter((h) => !handlers.includes(h))) {
+      handler();
+      process.removeListener('SIGINT', handler);
+    }
   });
 });

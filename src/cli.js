@@ -296,7 +296,7 @@ export async function routeEvent(config, event, adapter) {
 // Commands
 // ---------------------------------------------------------------------------
 
-async function cmdWatch(flags) {
+async function cmdWatch(flags, deps = {}) {
   const config = await getConfig(flags);
 
   // RT-006: warn on over-privileged tokens before entering the loop.
@@ -309,7 +309,7 @@ async function cmdWatch(flags) {
   const intervalSec = flags.has('interval')
     ? parseInt(flags.get('interval'), 10)
     : (config.source?.poll_interval_seconds ?? 60);
-  const adapter = await loadAdapter(config);
+  const adapter = await (deps.loadAdapter ?? loadAdapter)(config);
 
   let webhookServer = null;
   let statusHookServer = null;
@@ -349,10 +349,8 @@ async function cmdWatch(flags) {
 
   out(`[clagentic-triage] watch: polling every ${intervalSec}s. Ctrl-C to stop.`);
 
-  // Rate-limit backoff state (lr-b3a052): one instance for the process
-  // lifetime, shared across every tick() call, so a rate-limit hit in one
-  // lifecycle cycle suppresses GraphQL calls in subsequent cycles too — see
-  // runLifecycleCycle's docblock for the retry-storm this prevents.
+  // One instance for the process lifetime, shared across every tick() call: the
+  // rate-limit backoff and the record of work done (see runLifecycleCycle).
   const lifecycleBackoff = createLifecycleBackoffState();
 
   const tick = async () => {
@@ -384,7 +382,7 @@ async function cmdWatch(flags) {
           out(
             `[clagentic-triage] lifecycle cycle: merged_prs=${result.merged_prs} releases=${result.releases} ` +
             `open_prs=${result.open_prs} (skipped_unchanged=${result.open_prs_skipped_unchanged}) ` +
-            `applied=${result.applied}` +
+            `already_done=${result.already_done} failed=${result.failed} applied=${result.applied}` +
             (result.rate_limited
               ? ` (rate limited mid-cycle; backing off until ${new Date(lifecycleBackoff.backoffUntilMs).toISOString()})`
               : ''),
@@ -407,13 +405,28 @@ async function cmdWatch(flags) {
     }
   };
 
-  await tick();
-  const timer = setInterval(tick, intervalSec * 1000);
+  // The next cycle is scheduled only when the one before has ended, so no two
+  // run at once however long one takes.
+  let timer = null;
+  let stopped = false;
+  const cycle = async () => {
+    try {
+      await tick();
+    } catch (e) {
+      err(`[clagentic-triage] cycle error: ${e.message}`);
+    }
+    if (!stopped) {
+      timer = setTimeout(cycle, intervalSec * 1000);
+    }
+  };
+
+  await cycle();
 
   // Single teardown handler tears down both the poll timer and (if running)
   // the webhook server.
   process.on('SIGINT', () => {
-    clearInterval(timer);
+    stopped = true;
+    clearTimeout(timer);
     if (webhookServer) {
       webhookServer.close();
     }
@@ -454,7 +467,8 @@ async function cmdRun(flags) {
     const result = await runLifecycleCycle(config, adapter, routeEvent, lifecycleBackoff);
     out(
       `[clagentic-triage] lifecycle run: merged_prs=${result.merged_prs} releases=${result.releases} ` +
-      `open_prs=${result.open_prs} applied=${result.applied}` +
+      `open_prs=${result.open_prs} already_done=${result.already_done} failed=${result.failed} ` +
+      `applied=${result.applied}` +
       (result.rate_limited ? ' (rate limited mid-run)' : ''),
     );
   }
@@ -878,7 +892,7 @@ export async function main(argvIn = process.argv, deps = {}) {
 
     switch (command) {
       case 'watch':
-        await cmdWatch(flags);
+        await cmdWatch(flags, deps);
         break;
 
       case 'run':
