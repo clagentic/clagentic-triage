@@ -1235,3 +1235,28 @@ release again after its notes are edited.
 - `release-notice` run while the service routes the same release is not serialized
   against it.
 
+## DD-022: An answered issue has its own status, and the command on the path runs as the service's user
+
+**Decision:** `reply` posts a text somebody else wrote, unchanged, and gives the issue's
+waiting entries the final status `answered`. The poll leaves an answered issue alone until
+a person writes after the answer. `deploy/install.sh` installs `clagentic-triage` on the
+path; it changes to the service's user before anything of triage runs.
+
+**Rationale:**
+- An overridden entry is assessed again by the poll and an approved one is never looked at
+  again. An answered issue needs neither: it is quiet until the person writes.
+- Any person's comment counts, not only the last one: a bot writing after them must not
+  hide the message.
+- The text is not judged. Only an empty text and one holding a hidden mark of triage are
+  refused, because the latter in our own comment would count as a notice already given.
+- A comment of triage's own with the same text is not posted twice, which also completes a
+  run that posted and failed to record. With a person's message after it, nothing is taken
+  off the list.
+- A queue command run as root would leave a queue file the service cannot write, and a
+  caller's own config would answer with other settings. So the command on the path drops to
+  the service's user with a clean environment; the caller's text file is opened before that.
+
+**Known limits:**
+- A message that reaches the thread while an answer is being written counts as seen.
+- Issues closed in the meantime are not polled, so a later message there is not noticed.
+

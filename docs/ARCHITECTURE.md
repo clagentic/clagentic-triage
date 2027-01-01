@@ -152,7 +152,17 @@ The approval gate checks `config.auto_approve[]`. Each entry is an action class 
 The pending queue is a simple JSONL file (or pluggable store) that a human reviews and approves/overrides via CLI or web UI.
 
 Each pending item says why it waits in `queue_reason`: `awaiting_approval`, `awaiting_info`,
-`low_confidence`, `dispatch`, `escalate` or `assessment_failed`.
+`low_confidence`, `dispatch`, `escalate`, `assessment_failed` or `left_open_at_release` (an
+issue a stable release left open because a person wrote after the beta notice; it carries
+no assessment).
+
+### Answered issues
+
+`reply` gives every pending entry of the issue the final status `answered`, with the
+address of the comment; without one it adds an `answered` record. The poll does not
+assess such an issue again until a person, not an App or bot, writes a comment newer
+than the answer. Then the whole thread is assessed and gives a new entry that names
+the answered one. Comments are read only when the issue was updated after the answer.
 
 ### Failed model calls
 
