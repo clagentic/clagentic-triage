@@ -157,10 +157,11 @@ Versions before the split kept the program and the data together in
 installer settings you normally use:
 
 ```
-new="$(mktemp -d)"
-git clone https://github.com/clagentic/clagentic-triage "$new"
-sudo -E bash "$new/deploy/install.sh"
-rm -rf "$new"
+(
+  new="$(mktemp -d)" && trap 'rm -rf "$new"' EXIT &&
+  git clone https://github.com/clagentic/clagentic-triage "$new" &&
+  sudo -E bash "$new/deploy/install.sh"
+)
 ```
 
 Do not start the `deploy/install.sh` that lies in the install directory.
