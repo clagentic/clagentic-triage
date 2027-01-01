@@ -11,7 +11,7 @@ import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import {
   mkdtempSync, mkdirSync, writeFileSync, appendFileSync, chmodSync, chownSync, cpSync, rmSync,
-  readFileSync, readdirSync, existsSync, statSync, symlinkSync, realpathSync,
+  readFileSync, readdirSync, existsSync, statSync, lstatSync, symlinkSync, realpathSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
@@ -225,7 +225,20 @@ describe('deploy/install.sh — code folder and data folder', { skip }, () => {
     return { CLAGENTIC_TRIAGE_CODE_DIR: join(shared, ...below) };
   }
 
-  const REJECTED = [
+  /** The installer gives the link itself away, never what it leads to. */
+  function linkedDataFolder(h) {
+    const target = join(h.root, 'target');
+    mkdirSync(target);
+    mkdirSync(dirname(h.data));
+    symlinkSync(target, h.data);
+
+    h.installed({ CLAGENTIC_TRIAGE_INSTALL_DIR: `${h.data}/` });
+
+    assert.equal(statSync(target).uid, 0);
+    assert.equal(lstatSync(h.data).uid, SERVICE.uid);
+  }
+
+  const FOLDERS = [
     { name: 'lies in the data folder', set: (h) => ({ CLAGENTIC_TRIAGE_CODE_DIR: join(h.data, 'code') }) },
     { name: 'is the data folder', set: (h) => ({ CLAGENTIC_TRIAGE_CODE_DIR: h.data }) },
     { name: 'holds the data folder', set: (h) => ({ CLAGENTIC_TRIAGE_CODE_DIR: dirname(h.data) }) },
@@ -248,10 +261,12 @@ describe('deploy/install.sh — code folder and data folder', { skip }, () => {
         return { CLAGENTIC_TRIAGE_CODE_DIR: join(above, 'code') };
       },
     },
+    { title: 'a link at the data folder\'s path: what it leads to keeps its owner', run: linkedDataFolder },
   ];
-  for (const [index, row] of REJECTED.entries()) {
-    it(`AC5: a code folder that ${row.name} stops the run before anything changes`, () => {
-      const h = host(`rejected-${index}`);
+  for (const [index, row] of FOLDERS.entries()) {
+    it(row.title ?? `AC5: a code folder that ${row.name} stops the run before anything changes`, () => {
+      const h = host(`folders-${index}`);
+      if (row.run) return row.run(h);
       mkdirSync(h.data, { recursive: true });
       const folder = row.set(h)?.CLAGENTIC_TRIAGE_CODE_DIR ?? h.code;
       const files = () => run('find', [h.root, '-printf', '%p %U %m\\n']).stdout;

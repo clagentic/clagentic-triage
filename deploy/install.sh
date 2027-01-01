@@ -391,7 +391,8 @@ if [ ! -d "${INSTALL_DIR}" ]; then
     mkdir -p "${INSTALL_DIR}"
 fi
 if [ "${SKIP_SYSTEMD}" != "1" ]; then
-    chown "${RUN_USER}:${RUN_GROUP}" "${INSTALL_DIR}"
+    # -h, and no trailing slash: a link here is never followed.
+    chown -h "${RUN_USER}:${RUN_GROUP}" "${INSTALL_DIR%"${INSTALL_DIR##*[!/]}"}"
 fi
 if [ -e "${INSTALL_DIR}/.git" ]; then
     _log "the program files in ${INSTALL_DIR} are no longer used and may be deleted (see docs/DEPLOY.md)"
