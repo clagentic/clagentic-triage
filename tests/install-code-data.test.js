@@ -331,6 +331,77 @@ describe('deploy/install.sh — code folder and data folder', { skip }, () => {
     }
   });
 
+  /** What a finished install holds no longer answers the settings, or a file of it is gone. */
+  const STALE = [
+    {
+      name: 'data folder',
+      change: (h) => ({ CLAGENTIC_TRIAGE_INSTALL_DIR: join(h.root, 'data2') }),
+      holds: (set) => [`WorkingDirectory=${set}\n`, `cd ${set}\n`, `INSTALL_DIR=${set}\n`],
+    },
+    {
+      name: 'env file',
+      change: (h) => {
+        const file = join(h.root, 'other.env');
+        write(file, 'X=2\n');
+        return { CLAGENTIC_TRIAGE_ENV_FILE: file };
+      },
+      holds: (set) => [`EnvironmentFile=-${set}\n`, null, `ENV_FILE=${set}\n`],
+    },
+    {
+      name: 'run user',
+      change: () => ({ CLAGENTIC_TRIAGE_RUN_USER: 'daemon' }),
+      holds: (set) => [`User=${set}\n`, null, `RUN_USER=${set}\n`],
+    },
+    {
+      name: 'node path',
+      change: (h) => {
+        symlinkSync(process.execPath, join(h.root, 'node2'));
+        return { CLAGENTIC_TRIAGE_NODE_BIN: join(h.root, 'node2') };
+      },
+      holds: (set) => [null, `exec ${set} `, `NODE_BIN=${set}\n`],
+    },
+    {
+      name: 'key file setting',
+      change: (h) => ({ CLAGENTIC_TRIAGE_GITHUB_APP_PRIVATE_KEY_FILE: join(h.root, 'app.pem') }),
+      holds: (set) => [`PRIVATE_KEY_FILE=${set}\n`, null, `KEY_FILE=${set}\n`],
+    },
+    {
+      name: 'command, deleted',
+      change: (h) => {
+        rmSync(h.command);
+        return {};
+      },
+      holds: () => [null, null, 'src/cli.js'],
+    },
+  ];
+  for (const [index, row] of STALE.entries()) {
+    it(`a current commit with another ${row.name} installs again, and then skips`, () => {
+      const h = host(`stale-${index}`);
+      h.installed();
+      const extra = row.change(h);
+
+      h.installed(extra);
+
+      assert.equal(h.restarts(), 2);
+      const rendered = h.rendered();
+      for (const [i, text] of row.holds(Object.values(extra)[0]).entries()) {
+        if (text !== null) assert.ok(rendered[i]?.includes(text), `${text}\n${rendered[i]}`);
+      }
+      assert.match(h.installed(extra), /skip/);
+      assert.equal(h.restarts(), 2);
+    });
+  }
+
+  it('a command that is not ours is left alone and does not make an install stale', () => {
+    const h = host('foreign-command');
+    write(h.command, '#!/bin/sh\n', 0o755);
+    h.installed();
+
+    assert.match(h.installed(), /skip/);
+    assert.equal(h.restarts(), 1);
+    assert.equal(readFileSync(h.command, 'utf8'), '#!/bin/sh\n');
+  });
+
   it('AC9: CLAGENTIC_TRIAGE_SKIP_SYSTEMD=1 fills the code folder and makes no unit, user or command', () => {
     const h = host('no-systemd');
 

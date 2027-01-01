@@ -1264,6 +1264,8 @@ path; it changes to the service's user before anything of triage runs.
   after the read on a thread that had no comment.
 - Issues closed in the meantime are not polled, so a later message there is not noticed.
 
+**Extended by DD-024:** a release notice gives waiting entries the status `answered` too.
+
 ## DD-023: The program and the data of an installed service live in two folders
 
 **Decision:** The git checkout, `node_modules`, the npm cache, the record of the installed
@@ -1285,3 +1287,26 @@ service's user. The unit starts everything as the service's user.
   running process alone, but the code folder then holds the new source without its
   complete `node_modules` until a run completes.
 - Old program files stay in the data folder until they are deleted by hand.
+
+## DD-024: A release notice answers the entries that waited before it
+
+**Decision:** when a release notice stands on an issue, posted just now or found there, the
+issue's pending entries queued before the notice get the status `answered` with
+`resolved_action` `release_notice`, unless a person has written after any release notice
+of triage on the issue. This extends the answered status of DD-022.
+
+**Rationale:**
+- An issue that has been told its change is out no longer waits for an answer. A rejected
+  entry would be assessed again and an approved one never looked at again; an answered one
+  is quiet until the person writes.
+- A person's word after a notice keeps the issue waiting, as it keeps it open at a stable
+  release.
+- Entries queued after the notice are about something newer and stay. No record is added
+  for an issue without a waiting entry.
+- The one function that gives the notice does it, so the release step, `release-notice`
+  and the status hook behave alike. A failed write of the queue fails the issue, and the
+  retry posts nothing twice.
+
+**Known limits:**
+- A notice found on the thread is dated by the source, an entry by the host, so clocks
+  that differ shift which entries count as older.

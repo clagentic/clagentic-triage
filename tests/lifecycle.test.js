@@ -24,6 +24,8 @@ import {
 } from '../src/lifecycle.js';
 import { enqueue, readAll } from '../src/queue.js';
 import * as githubAdapter from '../src/adapters/github.js';
+import { runPipeline } from '../src/pipeline.js';
+import { startLlmStub } from './fixtures/llm-stub.js';
 import { routeEvent, main } from '../src/cli.js';
 
 const { AdapterError } = githubAdapter;
@@ -853,8 +855,10 @@ function makeReleaseRepo({ pulls = [], issues = {}, notes = '' } = {}) {
     const body = init.body ? JSON.parse(init.body) : null;
     if (rest === 'comments') {
       gh.writes.push(`comment ${number}`);
-      issue.comments.push({ body: body.body, user: { login: 'triage-bot' } });
-      return json({ html_url: 'https://example.test/c' });
+      const id = issue.comments.length + 1;
+      const html_url = `https://example.test/issues/${number}#c${id}`;
+      issue.comments.push({ id, body: body.body, created_at: new Date().toISOString(), html_url, user: { login: 'triage-bot' } });
+      return json({ html_url });
     }
     if (method === 'PATCH') {
       gh.writes.push(`close ${number} ${body.state_reason}`);
@@ -947,6 +951,7 @@ describe('release step', () => {
     ['a pull request whose merge commit is outside the range does not count', { mergeCommit: 'elsewhere' }, {}, []],
     ['pull requests of a commit and closing issues are read to the last page', { paged: true, closes: [42, 43] }, {}, [...stableWrites(42), ...stableWrites(43)]],
     ['AC16: a person wrote after the beta notice, so it stays open', {}, { 42: { comments: [ownBeta, person] } }, stableWrites(42).slice(0, 3)],
+    ['a login ending in [bot] is not a person, whatever its type', {}, { 42: { comments: [ownBeta, { body: 'Note.', user: { login: 'helper[bot]', type: 'User' } }] } }, stableWrites(42)],
     ['AC17: the beta notice of the same tag does not stand for the stable one', {}, { 42: { comments: [ownBeta] } }, stableWrites(42)],
   ];
   for (const [title, more, issues, writes] of TOLD) {
@@ -1132,6 +1137,160 @@ describe('release step', () => {
       assert.deepEqual(gh.writes, ['comment 42']);
       assert.deepEqual(gh.issues[42].labels, [label]);
     });
+  }
+
+  // A release notice answers the entries that waited before it (DD-024).
+  const entry = (n, queuedAt) => ({
+    id: `item-${n}-${queuedAt.slice(0, 19)}`, queued_at: queuedAt, status: 'pending', queue_reason: 'awaiting_approval',
+    event: { id: `owner/repo#${n}`, repo: 'owner/repo', number: n }, assessment: { verdict: 'accept', confidence: 0.9 },
+  });
+  const queueFile = () => join(dir, 'pending.jsonl');
+  const write = (...entries) => writeFile(queueFile(), entries.map((e) => `${JSON.stringify(e)}\n`).join(''));
+  const statuses = async () => (await readAll(config())).map((e) => e.status);
+
+  /** `release-notice owner/repo <tag>` through main; returns what it printed. */
+  async function releaseNotice(t, tag, ...flags) {
+    const configPath = join(dir, 'config.json');
+    await writeFile(configPath, JSON.stringify({ source: { repos: ['owner/repo'] }, pending_queue: queueFile() }));
+    const saved = { ...process.env };
+    process.env.HOME = dir;
+    process.env.CLAGENTIC_TRIAGE_GITHUB_TOKEN = 'test-token';
+    delete process.env.CLAGENTIC_TRIAGE_ENV_FILE;
+    let printed = '';
+    const real = process.stdout.write.bind(process.stdout);
+    const stdout = mock.method(process.stdout, 'write', (chunk, ...rest) =>
+      (typeof chunk === 'string' ? ((printed += chunk), true) : real(chunk, ...rest)));
+    try {
+      await main(['node', 'cli', 'release-notice', ...flags, 'owner/repo', tag, '--config', configPath]);
+    } finally {
+      stdout.mock.restore();
+      process.env = saved;
+    }
+    return printed;
+  }
+
+  const notice = (text, created_at) => ({ id: 1, body: text, created_at, html_url: 'https://example.test/n', user: { login: 'triage-bot' } });
+
+  const WAITING = [
+    {
+      name: 'AC1 AC4: a beta takes the waiting entry off, the polls are quiet, and a person\'s message gives one new entry',
+      run: async () => {
+        const llm = await startLlmStub({
+          verdict: 'accept', confidence: 0.9, reasoning: 'ok',
+          suggested_action: { classes: ['respond'], body: 'Noted.', dispatch_target: null, labels: [] },
+        });
+        try {
+          const gh = repo({ pulls: [pull(1, [42])] });
+          // The model stub listens on the host; everything else is the repository stub.
+          globalThis.fetch = (url, init) => (String(url).startsWith(llm.url) ? realFetch(url, init) : gh.fetch(url, init));
+          gh.releases.push(gh.beta);
+          await write(entry(42, ago(20)));
+          await cycle();
+          const [answered] = await readAll(config());
+          assert.deepEqual(gh.writes, betaWrites(42));
+          assert.deepEqual(
+            [answered.status, answered.resolved_action, answered.comment_url],
+            ['answered', 'release_notice', 'https://example.test/issues/42#c1'],
+          );
+
+          const own = config({ runner: 'openai-compatible', runner_url: llm.url, model: 'm', task_index: join(dir, 'tasks.jsonl') });
+          const poll = async () => {
+            const event = await githubAdapter.get_item(own, { repo: 'owner/repo', number: 42 });
+            event.metadata.updated_at = new Date(Date.now() + 120_000).toISOString();
+            await runPipeline(own, [event], githubAdapter);
+          };
+          await poll();
+          await poll();
+          assert.equal(llm.prompts.length, 0);
+
+          gh.issues[42].comments.push({ id: 9, body: 'It still fails.', created_at: new Date().toISOString(), user: { login: 'someone', type: 'User' } });
+          await poll();
+          await poll();
+          assert.equal(llm.prompts.length, 1);
+          assert.deepEqual(await statuses(), ['answered', 'pending']);
+        } finally {
+          await llm.close();
+        }
+      },
+    },
+    {
+      name: 'AC2: release-notice over a notice that stands posts nothing; the dry run names the entry and writes nothing',
+      run: async (t) => {
+        const gh = repo({ pulls: [pull(1, [42])], issues: { 42: { comments: [notice(STABLE_TEXT, ago(1))] } } });
+        gh.releases.push(gh.stable);
+        await write(entry(42, ago(20)));
+        const before = await readFile(queueFile(), 'utf8');
+        const [{ id }] = await readAll(config());
+
+        const dry = await releaseNotice(t, 'v3', '--dry-run');
+        assert.ok(dry.includes(`owner/repo#42: comment already there, label released, take off entries ${id}, close as completed\n`), dry);
+        assert.equal(await readFile(queueFile(), 'utf8'), before);
+        assert.deepEqual(gh.writes, []);
+
+        const real = await releaseNotice(t, 'v3');
+        assert.ok(real.includes(`take off entries ${id}`), real);
+        assert.deepEqual(gh.writes, stableWrites(42).slice(1));
+        assert.deepEqual(await statuses(), ['answered']);
+      },
+    },
+    ...[['older', 20], ['newer', 1]].map(([age, hours]) => ({
+      name: `AC3: a person wrote after the beta notice, so a pending entry ${age} than it stays and the issue open`,
+      run: async (t) => {
+        const beta = notice(BETA_TEXT, ago(2));
+        const gh = repo({ pulls: [pull(1, [42])], issues: { 42: { comments: [beta, person] } } });
+        await write(entry(42, ago(hours)));
+        gh.releases.push(gh.beta);
+        await releaseNotice(t, 'v2');
+        assert.deepEqual(await statuses(), ['pending']);
+        gh.releases.push({ ...gh.beta, id: 4, tag_name: 'v4' });
+        await releaseNotice(t, 'v4');
+        assert.deepEqual(await statuses(), ['pending']);
+        gh.releases.push(gh.stable);
+        await releaseNotice(t, 'v3');
+        assert.deepEqual(await statuses(), ['pending']);
+        assert.equal(gh.issues[42].state, 'OPEN');
+      },
+    })),
+    {
+      name: 'AC5: a queue that cannot be written fails the release, and the retry posts nothing twice and takes the entry off',
+      run: async () => {
+        mock.timers.enable({ apis: ['Date'], now: Date.now() });
+        const gh = repo({ pulls: [pull(1, [42])] });
+        gh.releases.push(gh.beta);
+        await write(entry(42, ago(20)));
+        const own = config({ queue_lock_timeout_ms: 0 });
+        await writeFile(`${queueFile()}.lock`, JSON.stringify({ pid: process.pid, token: 'held', acquired_at: new Date().toISOString() }));
+        const state = createLifecycleBackoffState();
+
+        assert.equal((await runLifecycleCycle(own, githubAdapter, routeEvent, state)).failed, 1);
+        assert.deepEqual(await statuses(), ['pending']);
+        await rm(`${queueFile()}.lock`);
+        mock.timers.setTime(Date.now() + 61_000);
+        await runLifecycleCycle(own, githubAdapter, routeEvent, state);
+
+        assert.equal(gh.issues[42].comments.length, 1);
+        assert.deepEqual(await statuses(), ['answered']);
+      },
+    },
+    {
+      name: 'AC6: an entry queued after the notice and one of another issue stay, an issue without an entry gets none',
+      run: async () => {
+        const gh = repo({
+          pulls: [pull(1, [42, 43])],
+          issues: { 42: { comments: [notice(STABLE_TEXT, ago(5))] }, 43: {} },
+        });
+        gh.releases.push(gh.stable);
+        await write(entry(42, ago(20)), entry(42, ago(1)), entry(7, ago(20)));
+
+        await cycle();
+
+        assert.deepEqual(await statuses(), ['answered', 'pending', 'pending']);
+        assert.deepEqual((await readAll(config())).map((e) => e.event.number), [42, 42, 7]);
+      },
+    },
+  ];
+  for (const row of WAITING) {
+    it(row.name, row.run);
   }
 
   it('two deliveries of one release at once post one comment', async () => {

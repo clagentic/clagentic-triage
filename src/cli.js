@@ -991,7 +991,9 @@ Usage:
   clagentic-triage release-notice <owner/repo> <tag> [--dry-run] [--config <path>]
     Tell the issues closed by the pull requests in one published release of a
     watched repository: comment, and label in-beta for a prerelease or
-    released and close for a stable one. Nothing already posted is posted again. --dry-run writes nothing and
+    released and close for a stable one. Nothing already posted is posted again.
+    An issue's waiting entries older than its notice are taken off the list,
+    unless a person has written since. --dry-run writes nothing and
     prints each issue, the action and the whole text. Exits 1 when the release
     or repository is not found or an issue failed.
 

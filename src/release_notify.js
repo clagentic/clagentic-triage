@@ -11,10 +11,15 @@
  * version, and a marker counts only in a comment written by the identity triage
  * posts with, so nobody else can suppress a notice by pasting one. An adapter
  * that cannot tell its own comments posts no notice.
+ *
+ * An issue that has its notice no longer waits for an answer: the entries of the
+ * pending queue that are older than the notice are answered by it (DD-024).
  */
 
 import { resolveVocabulary } from './labels.js';
 import { applyStatus, statusLabel } from './status_transition.js';
+import { consumedCommentMarker, isPersonComment } from './awaiting_info.js';
+import { answerIssue, threadReadTime } from './queue.js';
 
 /** The status/* values of a stable release and of a prerelease (DD-012). */
 const RELEASED_STATUS_VALUE = 'released';
@@ -86,17 +91,22 @@ function _template(config, key, fallback) {
 }
 
 /**
- * What the thread says: `told`, our own comment already carries this notice (a
- * marker with a task_id and one without cover each other; two tasks do not);
- * `answered`, a person wrote after our own prerelease notice.
+ * What the thread says: `notice`, the index of our own comment that carries this
+ * notice, or -1 (a marker with a task_id and one without cover each other; two
+ * tasks do not); `answered`, a person wrote after our own prerelease notice;
+ * `spokenSince`, a person wrote after any release notice of ours.
  */
 async function _readThread(config, adapter, comments, task_id, kind, version) {
-  let told = false;
-  let answered = false;
+  let notice = -1;
+  let noticed = false;
+  let spokenSince = false;
   let beta = false;
-  for (const comment of comments) {
+  let answered = false;
+  for (const [index, comment] of comments.entries()) {
     if (!(await adapter.is_own_comment(config, comment))) {
-      answered ||= beta && comment.user?.type !== 'Bot';
+      const person = isPersonComment(comment);
+      spokenSince ||= noticed && person;
+      answered ||= beta && person;
       continue;
     }
     const found = MARKER_RE.exec(comment.body ?? '');
@@ -104,13 +114,18 @@ async function _readThread(config, adapter, comments, task_id, kind, version) {
       continue;
     }
     const [, foundTask, foundKind = 'stable', foundVersion] = found;
+    noticed = true;
     beta ||= foundKind === 'prerelease';
-    told ||=
+    if (
+      notice === -1 &&
       foundKind === kind &&
       _sameVersion(foundVersion, String(version ?? '')) &&
-      !(foundTask && task_id && foundTask !== task_id);
+      !(foundTask && task_id && foundTask !== task_id)
+    ) {
+      notice = index;
+    }
   }
-  return { told, answered };
+  return { notice, answered, spokenSince };
 }
 
 /** Per issue, so two deliveries of one release cannot both find no marker. */
@@ -131,7 +146,9 @@ function _inTurn(key, task) {
 /**
  * Post the release notice on one item and set its only status/* label:
  * `released`, or `in-beta` for a prerelease. Safe to repeat: a notice already there is
- * not posted again and a label already there is left.
+ * not posted again and a label already there is left. The pending entries of the
+ * item queued before the notice become answered, unless a person wrote after any
+ * release notice of ours.
  *
  * @param {object} config
  * @param {object} adapter - source adapter (post_comment, list_comments,
@@ -146,12 +163,14 @@ function _inTurn(key, task) {
  * @param {string} [target.task_id]     - the status hook; comment_template unless prerelease
  * @param {string|null} [target.task_url]
  * @param {object} [opts]
- * @param {boolean} [opts.dryRun] - write nothing; say what would be posted
+ * @param {boolean} [opts.dryRun] - write nothing; say what would be done
  * @returns {Promise<{ posted: boolean, labeled: boolean, told: boolean, answered: boolean,
- *   refused: boolean, status: string|null, body: string, comment_url: string|null }>}
+ *   refused: boolean, status: string|null, body: string, comment_url: string|null, taken: string[] }>}
  *   told: the notice was already there; answered: a person wrote after our
  *   prerelease notice; refused: nothing is done, the adapter cannot tell its
- *   own comments; status: the status/* value it sets
+ *   own comments; status: the status/* value it sets; taken: ids of the entries
+ *   answered, or with dryRun that would be
+ * @throws when the entries cannot be written; a repeat posts nothing twice
  */
 export async function applyReleaseNotice(config, adapter, target, { dryRun = false } = {}) {
   const { repo, number, url, task_id, task_url = null, version = null, release_url = null, prerelease = false } = target;
@@ -169,7 +188,7 @@ export async function applyReleaseNotice(config, adapter, target, { dryRun = fal
   const body = _renderTemplate(template, { version, release_url, task_url, task_id, repo, number })
     .replace(/\[([^\]]*)\]\(\)/g, '$1');
 
-  const nothing = { posted: false, labeled: false, told: false, answered: false, refused: false, status: null, body, comment_url: null };
+  const nothing = { posted: false, labeled: false, told: false, answered: false, refused: false, status: null, body, comment_url: null, taken: [] };
   if (typeof adapter.is_own_comment !== 'function') {
     console.warn(
       `[release] no notice on ${repo}#${number}: the adapter has no is_own_comment, ` +
@@ -180,8 +199,11 @@ export async function applyReleaseNotice(config, adapter, target, { dryRun = fal
 
   const kind = prerelease ? 'prerelease' : 'stable';
   return _inTurn(`${repo}#${number}`, async () => {
+    const readAt = threadReadTime();
     const comments = await adapter.list_comments(config, event);
-    const { told, answered } = await _readThread(config, adapter, comments, task_id, kind, version);
+    const { notice, answered, spokenSince } = await _readThread(config, adapter, comments, task_id, kind, version);
+    const told = notice !== -1;
+    const noticeAt = told ? comments[notice].created_at : new Date().toISOString();
 
     const status = await _statusFor(config, adapter, event, prerelease);
 
@@ -198,6 +220,19 @@ export async function applyReleaseNotice(config, adapter, target, { dryRun = fal
       }
     }
 
-    return { ...nothing, posted, labeled, told, answered, status, comment_url: commentUrl };
+    const taken = spokenSince ? [] : await answerIssue(config, {
+      event: { ...event, id: `${repo}#${number}` },
+      comment_url: told ? comments[notice].html_url : commentUrl,
+      read_at: readAt,
+      consumed_comment: consumedCommentMarker(told ? comments.slice(0, notice) : comments),
+      resolved_action: 'release_notice',
+      queued_before: noticeAt ?? '',
+      dry_run: dryRun,
+    });
+    if (taken.length > 0 && !dryRun) {
+      console.log(`[release] ${repo}#${number}: entries taken off the list: ${taken.join(', ')}`);
+    }
+
+    return { ...nothing, posted, labeled, told, answered, status, comment_url: commentUrl, taken };
   });
 }
