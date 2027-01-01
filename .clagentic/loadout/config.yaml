@@ -79,14 +79,14 @@ merge:
   # repo-committed config) does not block wiring this step for this repo.
   #
   # loadout-merge is this repo's confirmed live merge path (PRs #30, #31, #32
-  # merged by clagentic-merger[bot], "Merged via clagentic-loadout v0.1.0"),
-  # so THIS file -- not .crew/naomi.yaml -- is the config loadout-merge
-  # actually reads for post-merge automation. .crew/naomi.yaml's own
+  # merged by the merger role, "Merged via clagentic-loadout v0.1.0"),
+  # so THIS file -- not the legacy merge config under .crew/ -- is the config
+  # loadout-merge actually reads for post-merge automation. That file's own
   # post_merge_steps section is now dead for this repo; see the comment
   # there pointing back here.
   #
-  # on_failure: fail (deliberately NOT warn, unlike the old dead
-  # .crew/naomi.yaml value) per operator directive 2026-07-14: lr-0d45 found
+  # on_failure: fail (deliberately NOT warn, unlike the old dead value under
+  # .crew/) per operator directive 2026-07-14: lr-0d45 found
   # that warn-only post-merge install failures let a merge report green while
   # the running build silently lags main -- exactly the failure this task
   # (lr-882af5) is fixing, so a failed deploy here must be loud, not

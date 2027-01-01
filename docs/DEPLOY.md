@@ -25,10 +25,14 @@ data folder it runs no git command, executes nothing and reads no file. It
 creates the data folder when it is missing and gives that folder itself to the
 service's user; it changes the owner of nothing inside it.
 
-The code folder must be apart from the data folder, and neither it nor a folder
-above it may belong to the service's user or be writable by that user or its
-group. A folder above it with the sticky bit is fine. Otherwise the installer
-stops with one line that names the folder, before it changes anything. A
+Code folder and data folder must be apart: neither is the other nor lies in it.
+Neither the code folder nor a folder above it may belong to the service's user or
+be writable by that user, its group or everybody. One exception: a folder with
+the sticky bit further up is fine when the next folder below it on the path
+exists already and does not belong to the service's user. The exception does not
+hold for the folder that directly holds the code folder and its lock file.
+Otherwise the installer stops with one line that names the folder, before it
+changes anything. A
 symbolic link in the path is resolved first. The installer writes with
 umask 022, whatever umask it is started with. Its lock file lies beside the code
 folder (`<code folder>.lock`).
@@ -84,8 +88,11 @@ folder; create the service account if missing; `npm ci --omit=dev`; create the
 data folder if missing; render the run wrapper, the unit and the command; reload
 systemd, enable and restart the `clagentic-triage` unit (service name
 configurable via `CLAGENTIC_TRIAGE_SERVICE_NAME`). A failure before the unit is
-written leaves the running service and the command as they were, and the next
-run with the cause gone completes the install. A first clone is made in a
+written leaves the unit and the command as they were, and the next run with the
+cause gone completes the install. If the dependency step is what fails, the
+running service goes on, but the code folder is already at the new commit and
+may lack dependencies: run the installer again, successfully, before the next
+start of the service or use of the command. A first clone is made in a
 temporary folder beside the code folder and then renamed into place.
 
 ### Service user provisioning
@@ -249,8 +256,8 @@ executed actions or stop the item from resolving.
 `.clagentic/loadout/config.yaml` runs `deploy/install.sh` from
 `merge.post_merge_steps` after every merge to `main` (with `on_failure: fail`,
 so a failed deploy fails the merge step loudly). The legacy
-`post_merge_steps` block in `.crew/naomi.yaml` is inert for this repo and is
-not read. The invocation is host-agnostic — it does not SSH to
+`post_merge_steps` block in the merge config under `.crew/` is inert for this
+repo and is not read. The invocation is host-agnostic — it does not SSH to
 any named machine. Instead it assumes `deploy/install.sh` is being run
 *on* the deploy host (e.g. by a runner/agent that already has a shell on
 that host, or by a scheduled job on the host itself that periodically
